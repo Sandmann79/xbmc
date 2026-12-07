@@ -44,6 +44,7 @@ class Globals(Singleton):
     OS_WEBOS = 32
 
     is_addon = 'inputstream.adaptive'
+    use_mpd_proxy = True
     na = 'not available'
     watchlist = 'watchlist'
     library = 'library'
@@ -175,7 +176,7 @@ class Settings(Singleton):
         'hide_trailers', 'export_not_aired', 'show_cats', 'l3_request_hd'
     ])
     _BOOL_FALSE_SETTINGS = frozenset([
-        'json_dump_raw', 'ssl_verif', 'proxy_mpdalter'
+        'json_dump_raw', 'ssl_verif'
     ])
 
     def __init__(self):

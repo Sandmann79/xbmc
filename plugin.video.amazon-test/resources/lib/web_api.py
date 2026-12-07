@@ -531,7 +531,7 @@ class PrimeVideo(Singleton):
         for key in nodeKeys:
             entry = deepcopy(self._videodata[key]) if key in self._videodata else node[key]
             title = entry.get('title', nodeName)
-            itemPathURI = f"{path if key not in 'Watchlist' else 'root'}{self._separator}{quote_plus(key.encode('utf-8'))}"
+            itemPathURI = f"{path if key != 'Watchlist' else 'root'}{self._separator}{quote_plus(key.encode('utf-8'))}"
             ctxitems = []
 
             # Squash single season tv shows
@@ -576,7 +576,7 @@ class PrimeVideo(Singleton):
                 for k, v in self._videodata[pid]['metadata']['artmeta'].items():
                     if k not in entry['metadata']['artmeta']:
                         entry['metadata']['artmeta'][k] = v
-                for k in ['cast', 'genres', 'director']:
+                for k in ['cast', 'genre', 'director']:
                     if k not in entry['metadata']['videometa'] and k in self._videodata[pid]['metadata']['videometa']:
                         entry['metadata']['videometa'][k] = self._videodata[pid]['metadata']['videometa'][k]
             # In case of tv shows find the oldest season and apply its art
@@ -661,8 +661,8 @@ class PrimeVideo(Singleton):
                 if 4 == folderType and 1 > infoLabel.get('episode', 0):
                     continue
                 if export and 4 == folderType and bIsVideo:
-                    if 'episode' not in infoLabel or 'season' not in infoLabel or 'tvshowtitle' not in infoLabel or 'trailer' in infoLabel['title']:
-                        break
+                    if 'episode' not in infoLabel or 'season' not in infoLabel or 'tvshowtitle' not in infoLabel or 'trailer' in infoLabel['title'].lower():
+                        continue
                 addVideo(title, key, infoLabel, cm=ctxitems, export=export) if bIsVideo else addDir(title, str(folder), url, infoLabel, cm=ctxitems)
                 if export and folder:
                     self.Browse(itemPathURI, export=ft_exp[folderType])
@@ -670,8 +670,10 @@ class PrimeVideo(Singleton):
         if not export:
             # Set sort method and view
             # leave folderType if its a single content list or use the most common foldertype for mixed content, except episodes or seasons (it will break sorting)
-            folderType = folderType if 2 > len(set(folderTypeList)) else \
-            sorted([(folderTypeList.count(x), x) for x in set(folderTypeList) if x not in [3, 4]], reverse=True)[0][1]
+            if 2 <= len(set(folderTypeList)):
+                filtered_types = [(folderTypeList.count(x), x) for x in set(folderTypeList) if x not in [3, 4]]
+                candidates = filtered_types if filtered_types else [(folderTypeList.count(x), x) for x in set(folderTypeList)]
+                folderType = sorted(candidates, reverse=True)[0][1]
             # https://codedocs.xyz/xbmc/xbmc/group__python__xbmcplugin.html#ga85b3bff796fd644fb28f87b136025f40
             xbmcplugin.addSortMethod(self._g.pluginhandle, [
                 xbmcplugin.SORT_METHOD_NONE,  # Root
@@ -771,6 +773,7 @@ class PrimeVideo(Singleton):
                 return datestr
 
             # Try to decode the date as localized format
+            p = None
             try:
                 p = self._dateParserData[lang]['deconstruct'].search(datestr.lower())
             except: pass
@@ -938,11 +941,11 @@ class PrimeVideo(Singleton):
             parent = None
             season = {}
             bUpdatedVideoData = False
-            if bCacheRefresh or (urn not in self._videodata['urn2gti']):
+            if bCacheRefresh or (not urn) or (urn not in self._videodata['urn2gti']) or (self._videodata['urn2gti'][urn] not in self._videodata):
                 # Find the show the season belongs to
                 url += ('' if 'episodeListSize' in url else ('&' if '?' in url else '?') + 'episodeListSize=9999')
                 bUpdatedVideoData |= ParseSinglePage(oid, season, bCacheRefresh, data=preloaded_data, url=url)
-                seasonGTI = self._videodata['urn2gti'].get(urn)
+                seasonGTI = self._videodata['urn2gti'].get(urn) if urn else None
                 if seasonGTI and seasonGTI in self._videodata:
                     children = self._videodata[seasonGTI].get('children', [])
                     if children:
@@ -955,9 +958,16 @@ class PrimeVideo(Singleton):
                             bUpdatedVideoData |= upd
             else:
                 parent = self._videodata[self._videodata['urn2gti'][urn]].get('parent')
+                if parent and (parent not in self._videodata):
+                    parent = None
+                if (not parent) or (oid == parent):
+                    bUpdatedVideoData |= ParseSinglePage(oid, season, bCacheRefresh, url=url)
             bSeasonOnly = (not parent) or (oid == parent)
             if not bSeasonOnly:
-                o[parent] = deepcopy(self._videodata[parent])
+                if parent not in o:
+                    o[parent] = deepcopy(self._videodata[parent])
+                else:
+                    o[parent].update(deepcopy(self._videodata[parent]))
                 o = o[parent]
             for sid in season:
                 o[sid] = season[sid]
@@ -969,7 +979,7 @@ class PrimeVideo(Singleton):
             """
             urn = ExtractURN(url)
             # Load from cache, if available
-            if (not bCacheRefresh) and (urn in self._videodata['urn2gti']) and (self._videodata['urn2gti'][urn] in self._videodata):
+            if (not bCacheRefresh) and urn and (urn in self._videodata['urn2gti']) and (self._videodata['urn2gti'][urn] in self._videodata):
                 gti = self._videodata['urn2gti'][urn]
                 vd = self._videodata[gti]
                 # Movie
@@ -987,14 +997,17 @@ class PrimeVideo(Singleton):
                 siblings = sorted(siblings, key=(lambda k: get_key(0, self._videodata.get(k, {}), 'metadata', 'videometa', 'season')))
                 for gti in siblings:
                     # Add season if we're not inside a season already
-                    if (not bEpisodesOnly) and (gti not in o):
-                        o[gti] = deepcopy(self._videodata[gti])
+                    if not bEpisodesOnly:
+                        if gti not in o:
+                            o[gti] = deepcopy(self._videodata[gti])
+                        else:
+                            o[gti].update(deepcopy(self._videodata[gti]))
                         dest = o[gti]
                     else:
-                        o = deepcopy(self._videodata[gti])
+                        o.update(deepcopy(self._videodata[gti]))
                         dest = o
                     # Add cached episodes
-                    for c in dest['children']:
+                    for c in dest.get('children', []):
                         if c not in dest:
                             dest[c] = {}
                 return False
@@ -1045,7 +1058,7 @@ class PrimeVideo(Singleton):
 
             if ('self' in state) and (oid not in state['self']):
                 res = [x for x in state['self'] if oid in (state['self'][x].get('compactGTI' if self._g.UsePrimeVideo else 'asins') or '')]
-                if len(res) > 1:
+                if res:
                     oid = res[0]
 
             # Find out if it's a live event. Custom parsing rules apply
@@ -1161,7 +1174,7 @@ class PrimeVideo(Singleton):
             if 'detail' not in state:
                 return bUpdated
 
-            if urn not in self._videodata['urn2gti']:
+            if urn and (urn not in self._videodata['urn2gti']):
                 self._videodata['urn2gti'][urn] = title_id
 
             # Both of these versions have been spotted in the wild
@@ -1351,6 +1364,7 @@ class PrimeVideo(Singleton):
 
         bUpdatedVideoData = False  # Whether or not the pvData has been updated
         pageNumber = 1  # Page number
+        pagesSinceFlush = 0
 
         while 0 < len(requestURLs):
             # Stufe: Wenn mehrere Folge-URLs (z.B. Episoden-Paginierung oder Siblings) in der Queue liegen,
@@ -1374,6 +1388,7 @@ class PrimeVideo(Singleton):
 
             for requestURL in batch_urls:
                 o = obj
+                bSinglePage = False
 
                 # Load content
                 bCouldNotParse = False
@@ -1430,7 +1445,7 @@ class PrimeVideo(Singleton):
                 # Categories
                 elif 'collections' in cnt or 'containers' in cnt:
                     var = 'collection' if len(cnt.get('collections', [])) > 0 else 'container'
-                    filtered_col = [x for x in cnt[var + 's'] if x[var + 'Type'].lower() not in ['chartscarousel', 'standardhero', 'textcontainer', 'superhero', 'tentpolehero']]
+                    filtered_col = [x for x in cnt.get(var + 's', []) if x[var + 'Type'].lower() not in ['chartscarousel', 'standardhero', 'textcontainer', 'superhero', 'tentpolehero']]
                     if len(filtered_col) > 1:
                         for collection in filtered_col:
                             if 'text' in collection or 'title' in collection:
@@ -1465,7 +1480,7 @@ class PrimeVideo(Singleton):
                                              '&decorationScheme=web-decoration-asin-v4&featureScheme=web-features-v6&widgetScheme=web-explorecs-v11&dynamicFeatures=integration'
                                              '&dynamicFeatures=CLIENT_DECORATION_ENABLE_DAAPI&dynamicFeatures=ENABLE_DRAPER_CONTENT&dynamicFeatures=HorizontalPagination'
                                              '&dynamicFeatures=CleanSlate&dynamicFeatures=EpgContainerPagination&dynamicFeatures=ENABLE_GPCI&dynamicFeatures=SupportsImageTextLinkTextInStandardHero')
-                                    if 'collectionType' not in q:
+                                    if not any(x.startswith('collectionType=') for x in q):
                                         q.append('collectionType=Container')
                                     if var == 'collection':
                                         q.append('facetType=' + collection['facet']['facetType'])
@@ -1514,7 +1529,7 @@ class PrimeVideo(Singleton):
                     vo = cnt['results'] if 'results' in cnt else return_item(cnt, 'viewOutput', 'features', wl_lib, 'content')
                     vo = return_item(vo, 'content', 'baseOutput', 'containers')
                     if isinstance(vo, list):
-                        vo = vo[0]
+                        vo = vo[0] if vo else {}
                     items = vo.get('entities', []) + vo.get('items', []) + vo.get('content', {}).get('items', [])
 
                     # Stufe 1 (Paralleler Prefetch der Katalog-Elemente):
@@ -1603,23 +1618,26 @@ class PrimeVideo(Singleton):
                                 bSeasonOnly = (not parent_id) or (oid_pa == parent_id)
                                 target_o = o_pa
                                 if not bSeasonOnly:
-                                    target_o[parent_id] = deepcopy(self._videodata[parent_id])
+                                    if parent_id not in target_o:
+                                        target_o[parent_id] = deepcopy(self._videodata[parent_id])
+                                    else:
+                                        target_o[parent_id].update(deepcopy(self._videodata[parent_id]))
                                     target_o = target_o[parent_id]
                                 for sid in season_pa:
                                     target_o[sid] = season_pa[sid]
 
 
                     # Single page
-                    bSinglePage = False
                     if 'state' in cnt or 'widgets' in cnt:
                         bSinglePage = True
                         with self._dbLock:
                             bUpdatedVideoData |= ParseSinglePage(breadcrumb[-1], o, bCacheRefresh, data=cnt, url=requestURL)
                     # Pagination
-                    if ('pagination' in cnt) or (key_exists(cnt, 'viewOutput', 'features', wl_lib, 'content', 'seeMoreHref'))\
+                    has_vo_pagination = key_exists(cnt, 'viewOutput', 'features', wl_lib, 'content', 'seeMoreHref')
+                    if ('pagination' in cnt) or has_vo_pagination \
                             or ('hasMoreItems' in cnt) or ('paginationTargetId' in vo):
                         nextPage = None
-                        if 'viewOutput' in cnt:
+                        if has_vo_pagination:
                             # Dynamic AJAX pagination
                             seeMore = cnt['viewOutput']['features'][wl_lib]['content']
                             if seeMore['nextPageStartIndex'] < seeMore['totalItems']:
@@ -1642,7 +1660,7 @@ class PrimeVideo(Singleton):
                                     q = {k.replace('targetId', 'paginationTargetId') if k in 'targetId' else k: v for k, v in q.items()}
                                     q.update({'collectionType': 'Container'} if 'collectionType' not in q else {})
                                     nextPage = '/gp/video/api/paginateCollection?' + urlencode(q, doseq=True)
-                        elif cnt.get('hasMoreItems', False) and 'startIndex=' in requestURL:
+                        elif cnt.get('hasMoreItems', False) and requestURL and 'startIndex=' in requestURL:
                             idx = int(re.search(r'startIndex=(\d*)', requestURL).group(1))
                             nextPage = requestURL.replace(f'startIndex={idx}', f'startIndex={idx + 20}')
                         elif 'paginationTargetUrl' in vo:
@@ -1653,7 +1671,7 @@ class PrimeVideo(Singleton):
                                  for k, v in vo.items() if k in ['collectionType', 'paginationServiceToken', 'paginationTargetId', 'tags', 'paginationStartIndex']]
                             q.append('pageSize=20&pageType=browse&pageId=default&variant=desktopWindows&actionScheme=default&payloadScheme=default'
                                      '&decorationScheme=web-search-decoration-tournaments-v2&featureScheme=web-search-v4&dynamicFeatures=HorizontalPagination&widgetScheme=web-explorecs-v11')
-                            if 'collectionType' not in q:
+                            if not any(x.startswith('collectionType=') for x in q):
                                 q.append('collectionType=Container')
                             nextPage = '/gp/video/api/paginateCollection?' + '&'.join(q)
 
@@ -1676,16 +1694,20 @@ class PrimeVideo(Singleton):
 
                             if bAutoPaginate:
                                 requestURLs.append(nextPage)
-                            else:
+                            elif 'nextPage' not in o:
                                 # Insert pagination folder
                                 o['nextPage'] = {'title': getString(30267), 'lazyLoadURL': nextPage, 'metadata': {'artmeta': {'thumb': self._g.NextIcon}}}
 
+                if not bSinglePage:
+                    pageNumber += 1
+                pagesSinceFlush += 1
+
             # Notify new page
             if 0 < len(requestURLs):
-                if (0 == (pageNumber % 5)) and bUpdatedVideoData:
+                if (pagesSinceFlush >= 5) and bUpdatedVideoData:
                     self._Flush(bFlushCacheData=False, bFlushVideoData=True)
                     bUpdatedVideoData = False
-                pageNumber += 1
+                    pagesSinceFlush = 0
                 NotifyUser(getString(30252).format(pageNumber))
 
         # Flush catalog and data

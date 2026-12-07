@@ -5,13 +5,15 @@
 # Created: 12/01/2019
 from http.server import BaseHTTPRequestHandler  # Python3 HTTP Server
 import ipaddress
+import json
 import re
 import secrets
 import socket
 import threading
+import time
 from socketserver import ThreadingTCPServer
 from unicodedata import lookup as _uni_lookup
-from urllib.parse import parse_qsl, unquote, urlparse
+from urllib.parse import parse_qsl, unquote, unquote_plus, urlparse
 
 from resources.lib.logging import Log
 from .configs import getConfig, writeConfig
@@ -49,6 +51,8 @@ _ALLOWED_HOST_SUFFIXES = (
     '.footprint.net',
     '.level3.net',
     '.media-amazon.com',
+    '.fastly-edge.com',
+    '.fastly.net',
 )
 
 # Pre-compiled regex patterns for TTMLv2 to SRT subtitle conversion (_CleanSubs) and MPD parsing
@@ -67,7 +71,9 @@ _RE_MPD_SEG_MEDIA_REL = re.compile(r'(<SegmentTemplate\b[^>]*\bmedia=")(?![a-z]+
 _RE_MPD_SEG_INIT_REL = re.compile(r'(<SegmentTemplate\b[^>]*\binitialization=")(?![a-z]+:|//|/)')
 _RE_MPD_SEG_MEDIA_ROOT = re.compile(r'(<SegmentTemplate\b[^>]*\bmedia=")/')
 _RE_MPD_SEG_INIT_ROOT = re.compile(r'(<SegmentTemplate\b[^>]*\binitialization=")/')
+_RE_MPD_BASEURL_REL = re.compile(r'<BaseURL>(?![a-z]+:|//|/)')
 _RE_MPD_BASEURL_ROOT = re.compile(r'<BaseURL>/([^<]*)</BaseURL>')
+_RE_MPD_DEFAULT_KID = re.compile(r'\b(?:[A-Za-z0-9_-]+:)?default_KID="([^"]+)"', flags=re.IGNORECASE)
 
 
 def _is_safe_upstream_url(endpoint):
@@ -99,7 +105,9 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
     server_version = 'AmazonVOD/0.1'
     sessions = {}  # Keep-Alive sessions
     _sessions_lock = threading.RLock()
-    _refused_licenses = {}  # license URL -> Amazon's refusal, answered locally when inputstream.adaptive asks again
+    _refused_licenses = {}  # (endpoint, session_token, envelope) -> (expires_at, status_code, body)
+    _refused_licenses_lock = threading.RLock()
+    _refused_license_ttl = 10.0
     _min_audio_keep_bitrate = 192000
     _log_audio_selection_details = False
     _host_re = re.compile(r'://([^/]+)/')
@@ -227,7 +235,8 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
             session = self.sessions.setdefault(host_key, requests.Session()) if host_key else requests.Session()
 
         cookie = None
-        if use_auth:
+        has_incoming_auth = any(k.lower() in ('cookie', 'authorization') for k in headers)
+        if use_auth and not has_incoming_auth:
             from resources.lib.common import MechanizeLogin
             cookie = MechanizeLogin(preferToken=True)
             if not cookie:
@@ -442,6 +451,19 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
         prefer_atmos = self._prefer_atmos
         return (1 if prefer_atmos and atmos else 0, codec_rank, max_bitrate)
 
+    @staticmethod
+    def _IsVideoAdaptationSetTag(attrs):
+        mime_type = attrs.get('mimeType', '')
+        return attrs.get('contentType') == 'video' or mime_type.startswith('video/')
+
+    @staticmethod
+    def _ExtractAdaptationSetKids(adaptation_xml):
+        return {
+            kid.strip().lower().replace('-', '')
+            for kid in _RE_MPD_DEFAULT_KID.findall(adaptation_xml)
+            if kid.strip()
+        }
+
     def _AlterPeriodAudio(self, period_data):
         import re
 
@@ -458,6 +480,7 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
         }
         allow_all = not chosen_langs or 'all' in chosen_langs
         matches = list(self._adaptation_set_re.finditer(period_data))
+        video_kids = set()
         all_infos = []
         infos = []
 
@@ -469,6 +492,9 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
             set_tag = full[:tag_end]
             set_body = full[tag_end:-16]  # len('</AdaptationSet>') == 16
             attrs = self._ParseTagAttributes(set_tag)
+            if self._IsVideoAdaptationSetTag(attrs):
+                video_kids.update(self._ExtractAdaptationSetKids(full))
+                continue
             if not self._IsAudioAdaptationSetTag(attrs):
                 continue
 
@@ -490,6 +516,7 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
                 'match': match,
                 'tag': set_tag,
                 'attrs': attrs,
+                'kids': self._ExtractAdaptationSetKids(full),
                 'track_id': attrs.get('audioTrackId', track_lang),
                 'track_lang': track_lang,
                 'track_kind': track_kind,
@@ -510,6 +537,16 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
 
         if not infos and not allow_all:
             infos = list(all_infos)
+
+        if video_kids and infos:
+            dual_key_infos = [info for info in infos if not (info['kids'] & video_kids)]
+            if dual_key_infos:
+                excluded = len(infos) - len(dual_key_infos)
+                if excluded:
+                    Log(f'[PS] Excluded {excluded} audio AdaptationSets sharing video KID', Log.DEBUG)
+                infos = dual_key_infos
+            else:
+                Log('[PS] No separate audio-key AdaptationSets found; keeping video-KID audio as fallback', Log.DEBUG)
 
         grouped = {}
         for info in infos:
@@ -588,7 +625,13 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
             self.send_error(403, 'Forbidden upstream host')
             return
 
-        status_code, headers, content = self._ForwardRequest('post', endpoint, headers, data)
+        # New PRS endpoints send a JSON body with Content-Type: text/plain; forward raw bytes unchanged
+        post_body = data
+        if self.raw_data and self.raw_data.lstrip()[:1] in (b'{', b'['):
+            post_body = self.raw_data
+            headers = {k: v for k, v in headers.items() if k.lower() != 'content-length'}
+
+        status_code, headers, content = self._ForwardRequest('post', endpoint, headers, post_body)
         if status_code is None:
             return
         try:
@@ -598,58 +641,99 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
             self._SendResponse(status_code, headers, json.dumps({'error': {'errorCode': f'HTTP{status_code}', 'message': f'HTTP Error {status_code}'}}))
             return
 
-        # Grab the subtitle urls, merge them in a single list, append the locale codes to let Kodi figure
-        # out which URL has which language, then sort them neatly in a human digestible order.
+        # Grab the subtitle urls (both legacy top-level and new PRS timedTextUrls.result),
+        # merge them in a single list, append locale codes for Kodi, and sort neatly.
         chosen_langs = getConfig('sub_langs', 'all').split(',')
         content['subtitles'] = []
         newsubs = []
         chosen_found = 0
 
+        tt_result = content.get('timedTextUrls', {}).get('result') if isinstance(content.get('timedTextUrls'), dict) else None
+        sub_sources = []
+        if isinstance(tt_result, dict):
+            if isinstance(tt_result.get('forcedNarrativeUrls'), list):
+                sub_sources.append((tt_result, 'forcedNarrativeUrls', True))
+            if isinstance(tt_result.get('subtitleUrls'), list):
+                sub_sources.append((tt_result, 'subtitleUrls', False))
+        else:
+            if isinstance(content.get('forcedNarratives'), list):
+                sub_sources.append((content, 'forcedNarratives', True))
+            if isinstance(content.get('subtitleUrls'), list):
+                sub_sources.append((content, 'subtitleUrls', False))
+
         # Count the number of duplicates with the same ISO 639-1 codes
-        langCount = {'forcedNarratives': {}, 'subtitleUrls': {}}
-        for sub_type in list(langCount):  # list() instead of .keys() to avoid py3 iteration errors
-            if sub_type in content:
-                for i in range(0, len(content[sub_type])):
-                    lang = self.split_lang(content[sub_type][i]['languageCode'])
-                    if lang not in langCount[sub_type]:
-                        if lang in chosen_langs or chosen_langs == 'all':
-                            chosen_found += 1
-                        langCount[sub_type][lang] = 0
-                    langCount[sub_type][lang] += 1
+        langCount = {}
+        for parent, sub_type, _ in sub_sources:
+            counts = {}
+            for sub in parent[sub_type]:
+                if not isinstance(sub, dict) or 'languageCode' not in sub:
+                    continue
+                lang = self.split_lang(sub['languageCode'])
+                if lang not in counts:
+                    if lang in chosen_langs or chosen_langs == ['all']:
+                        chosen_found += 1
+                    counts[lang] = 0
+                counts[lang] += 1
+            langCount[sub_type] = counts
         if chosen_found == 0:
             chosen_langs = 'all'
 
         # Merge the different subtitles lists in a single one, and append a spurious name file
         # to let Kodi figure out the locale, while at the same time enabling subtitles to be
         # proxied and transcoded on-the-fly.
-        for sub_type in list(langCount):  # list() instead of .keys() to avoid py3 iteration errors
-            if sub_type in content:
-                for i in range(0, len(content[sub_type])):
-                    fn = self._AdjustLocale(content[sub_type][i]['languageCode'], langCount[sub_type][self.split_lang(content[sub_type][i]['languageCode'])])
-                    ic = self.split_lang(fn)
-                    if ic in chosen_langs or chosen_langs == 'all':
-                        variants = '{}{}'.format(
-                            '-[CC]' if 'sdh' == content[sub_type][i]['type'] else '',
-                            '.Forced' if 'forcedNarratives' == sub_type else ''
-                        )
-                        # Proxify the URLs, with a make believe Kodi-friendly file name
-                        escapedurl = quote_plus(content[sub_type][i]['url'])
-                        content[sub_type][i]['url'] = 'http://127.0.0.1:{}/{}/subtitles/{}/{}{}.srt'.format(
-                            self.server.port,
-                            getattr(self.server, 'token', ''),
-                            escapedurl,
-                            fn,
-                            variants
-                        )
-                        cl = convertLanguage(ic, ENGLISH_NAME)
-                        newsubs.append((content[sub_type][i], cl, fn, variants, escapedurl))
-                del content[sub_type]  # Reduce the data transfer by removing the lists we merged
+        for parent, sub_type, is_forced in sub_sources:
+            for sub in parent[sub_type]:
+                if not isinstance(sub, dict) or 'languageCode' not in sub or 'url' not in sub:
+                    continue
+                fn = self._AdjustLocale(sub['languageCode'], langCount[sub_type][self.split_lang(sub['languageCode'])])
+                ic = self.split_lang(fn)
+                if ic in chosen_langs or chosen_langs in ('all', ['all']):
+                    variants = '{}{}'.format(
+                        '-[CC]' if 'sdh' == str(sub.get('type', '')).lower() else '',
+                        '.Forced' if is_forced else ''
+                    )
+                    # Proxify the URLs, with a make believe Kodi-friendly file name
+                    escapedurl = quote_plus(sub['url'])
+                    sub['url'] = 'http://127.0.0.1:{}/{}/subtitles/{}/{}{}.srt'.format(
+                        self.server.port,
+                        getattr(self.server, 'token', ''),
+                        escapedurl,
+                        fn,
+                        variants
+                    )
+                    cl = convertLanguage(ic, ENGLISH_NAME)
+                    newsubs.append((sub, cl, fn, variants, escapedurl))
+            del parent[sub_type]  # Reduce the data transfer by removing the lists we merged
 
         # Create the new merged subtitles list, and append time stretched variants.
         for sub in [x for x in sorted(newsubs, key=lambda sub: (sub[1], sub[2], sub[3]))]:
             content['subtitles'].append(sub[0])
 
         self._SendResponse(status_code, headers, json.dumps(content), True)
+
+    @staticmethod
+    def _ExtractLicenseCacheKey(endpoint, raw_data):
+        session_token = ''
+        envelope = ''
+        if raw_data:
+            raw_str = raw_data.decode('utf-8', errors='ignore') if isinstance(raw_data, bytes) else str(raw_data)
+            candidate = raw_str.lstrip()
+            if candidate.startswith('%7B') or candidate.startswith('%7b'):
+                candidate = unquote_plus(candidate)
+            if candidate.startswith('{'):
+                try:
+                    parsed = json.loads(candidate)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    session_token = str(parsed.get('sessionHandoffToken') or '')
+                    envelope = str(parsed.get('playbackEnvelope') or '')
+                else:
+                    tok_m = re.search(r'"sessionHandoffToken"\s*:\s*"([^"]*)"', candidate)
+                    env_m = re.search(r'"playbackEnvelope"\s*:\s*"([^"]*)"', candidate)
+                    session_token = tok_m.group(1) if tok_m else ''
+                    envelope = env_m.group(1) if env_m else ''
+        return (endpoint, session_token, envelope)
 
     def _ForwardLicense(self, endpoint, headers):
         """ Pass the Widevine license request through unchanged, log why Amazon refused it """
@@ -663,17 +747,28 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
             self.send_error(403, 'Forbidden upstream host')
             return
 
-        if endpoint in self._refused_licenses:
-            self._SendResponse(200, {'Content-Type': 'application/json'}, self._refused_licenses[endpoint])
+        now = time.monotonic()
+        cache_key = self._ExtractLicenseCacheKey(endpoint, getattr(self, 'raw_data', None))
+        with self._refused_licenses_lock:
+            expired = [k for k, v in self._refused_licenses.items() if v[0] <= now]
+            for k in expired:
+                self._refused_licenses.pop(k, None)
+            cached = self._refused_licenses.get(cache_key)
+        if cached is not None:
+            _, ref_status, ref_body = cached
+            self._SendResponse(ref_status, {'Content-Type': 'application/json'}, ref_body)
             return
         headers = {k: v for k, v in headers.items() if k.lower() != 'content-length'}
         status_code, headers, content = self._ForwardRequest('post', endpoint, headers, self.raw_data, use_auth=False)
         if status_code is None:
             return
-        if 'widevine2License' not in content:
+        if 'widevine2License' not in content and 'widevineLicense' not in content:
             Log(f'[PS] License request refused (HTTP {status_code}): {content[:2000]}', Log.ERROR)
-            if 'HdContentNotAllowed' in content:
-                self._refused_licenses[endpoint] = content
+            if 'HdContentNotAllowed' in content or 'Downgrade.Sd' in content:
+                with self._refused_licenses_lock:
+                    if len(self._refused_licenses) >= 64:
+                        self._refused_licenses.clear()
+                    self._refused_licenses[cache_key] = (time.monotonic() + self._refused_license_ttl, status_code, content)
         self._SendResponse(status_code, headers, content)
 
     def _AlterMPD(self, endpoint, headers, data):
@@ -703,12 +798,12 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
             def _rebase(data):
                 data = _RE_MPD_ROLE_SELF.sub('', data)
                 data = _RE_MPD_ROLE_PAIR.sub('', data)
-                data = data.replace('<BaseURL>', '<BaseURL>' + baseurl)
+                data = _RE_MPD_BASEURL_ROOT.sub(rf'<BaseURL>{rooturl}/\1</BaseURL>', data)
+                data = _RE_MPD_BASEURL_REL.sub('<BaseURL>' + baseurl, data)
                 data = _RE_MPD_SEG_MEDIA_REL.sub(r'\1' + baseurl, data)
                 data = _RE_MPD_SEG_INIT_REL.sub(r'\1' + baseurl, data)
                 data = _RE_MPD_SEG_MEDIA_ROOT.sub(r'\1' + rooturl + '/', data)
                 data = _RE_MPD_SEG_INIT_ROOT.sub(r'\1' + rooturl + '/', data)
-                data = _RE_MPD_BASEURL_ROOT.sub(rf'<BaseURL>{rooturl}/\1</BaseURL>', data)
                 return data
 
             Log('[PS] Altering audio <AdaptationSet>s', Log.DEBUG)

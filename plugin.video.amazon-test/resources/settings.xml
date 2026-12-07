@@ -388,9 +388,6 @@
 					<level>0</level>
 					<default>false</default>
 					<dependencies>
-						<dependency type="enable">
-							<condition operator="is" setting="proxy_mpdalter">true</condition>
-						</dependency>
 						<dependency type="visible">
 							<and>
 								<condition operator="is" setting="playmethod">3</condition>
@@ -422,16 +419,6 @@
 								<condition operator="is" setting="playmethod">3</condition>
 								<condition operator="is" setting="wvl1_device">false</condition>
 							</and>
-						</dependency>
-					</dependencies>
-					<control type="toggle"/>
-				</setting>
-				<setting id="proxy_mpdalter" type="boolean" label="30248" help="">
-					<level>0</level>
-					<default>true</default>
-					<dependencies>
-						<dependency type="visible">
-							<condition operator="is" setting="playmethod">3</condition>
 						</dependency>
 					</dependencies>
 					<control type="toggle"/>
@@ -498,30 +485,13 @@
 			</group>
 		</category>
 		<category id="language" label="30021" help="">
-			<group id="1">
-				<setting id="proxy_mpdalter" type="boolean" label="30248" help="">
-					<level>0</level>
-					<default>true</default>
-					<dependencies>
-						<dependency type="visible">
-							<condition on="property" name="InfoBool">false</condition>
-						</dependency>
-					</dependencies>
-					<control type="toggle"/>
-				</setting>
-			</group>
-			<group id="2" label="30033">
+			<group id="1" label="30033">
 				<setting id="audio_langs" type="action" label="30285" help="">
 					<level>0</level>
 					<data>RunPlugin(plugin://plugin.video.amazon-test/?mode=langSettings&url=audio_langs)</data>
 					<constraints>
 						<allowempty>true</allowempty>
 					</constraints>
-					<dependencies>
-						<dependency type="enable">
-							<condition operator="is" setting="proxy_mpdalter">true</condition>
-						</dependency>
-					</dependencies>
 					<control type="button" format="action"/>
 				</setting>
 				<setting id="audio_description" type="boolean" label="30005" help="">
@@ -530,18 +500,13 @@
 					<control type="toggle"/>
 				</setting>
 			</group>
-			<group id="3" label="30034">
+			<group id="2" label="30034">
 				<setting id="sub_langs" type="action" label="30286" help="">
 					<level>0</level>
 					<data>RunPlugin(plugin://plugin.video.amazon-test/?mode=langSettings&url=sub_langs)</data>
 					<constraints>
 						<allowempty>true</allowempty>
 					</constraints>
-					<dependencies>
-						<dependency type="enable">
-							<condition operator="is" setting="proxy_mpdalter">true</condition>
-						</dependency>
-					</dependencies>
 					<control type="button" format="action"/>
 				</setting>
 				<setting id="sub_stretch" type="boolean" label="30028" help="">
@@ -586,7 +551,7 @@
 		<category id="connection" label="30038" help="">
 			<group id="1">
 				<setting id="ssl_verif" type="boolean" label="30037" help="">
-					<level>0</level>
+					<level>3</level>
 					<default>false</default>
 					<control type="toggle"/>
 				</setting>

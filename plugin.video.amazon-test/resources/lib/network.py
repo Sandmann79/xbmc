@@ -163,10 +163,6 @@ def getURL(url, useCookie=False, silent=False, headers=None, rjson=True, check=F
         else:
             session.cookies.update(cj)
 
-    if (not silent) or _s.logging:
-        dispurl = re.sub(f'(?i){_g.tvdb}|{_g.tmdb}|&token=\\w+|&customerId=\\w+', '', url).strip()
-        Log(f"{'check' if check else method.lower()}URL: {dispurl}")
-
     def_headers = {'User-Agent': getConfig('UserAgent'),
                    'Accept-Language': _g.userAcceptLanguages,
                    'Accept-Encoding': 'gzip, deflate, br',
@@ -184,8 +180,19 @@ def getURL(url, useCookie=False, silent=False, headers=None, rjson=True, check=F
     if 'Host' not in headers:
         headers['Host'] = host
     """
+
     if '/api/' in url:
         headers['X-Requested-With'] = 'XMLHttpRequest'
+        method = 'POST'
+        parsed_url = urlparse(url)
+        postdata = parse_qs(parsed_url.query)
+        url = url.split('?')[0]
+
+    if (not silent) or _s.logging:
+        dispurl = re.sub(f'(?i){_g.tvdb}|{_g.tmdb}|&token=\\w+|&customerId=\\w+', '', url).strip()
+        if postdata is False:
+            dispurl += "".join(f'\n{k}: {",".join(v)}' for k, v in postdata.items()) if isinstance(postdata, dict) else postdata
+        Log(f"{'check' if check else method.lower()}URL: {dispurl}")
 
     try:
         req_headers = dict(session.headers)

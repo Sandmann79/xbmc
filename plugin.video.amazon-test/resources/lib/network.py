@@ -1010,14 +1010,10 @@ def buildPlaybackResourcesRequest(title_id, streamtype, playback_envelope, resou
     }
 
     playable_live_types = {
-        mtype: {
-            'daiSettings': {
-                'supportsDai': 'supported',
-                'supportedDaiFeatures': {'supportsEmbeddedTrickplay': 'supported'},
-            },
-            'embeddedTrickplaySettings': {'supportsEmbeddedTrickplay': 'supported'},
+        'Live': {
+            'daiSettings': {'supportsDai': 'notSupported'},
+            'embeddedTrickplaySettings': {'supportsEmbeddedTrickplay': 'notSupported'},
         }
-        for mtype in ('PatternTemplate', 'Accumulating', 'Live')
     }
 
     if kind == 'LINEAR':
@@ -1052,13 +1048,13 @@ def buildPlaybackResourcesRequest(title_id, streamtype, playback_envelope, resou
             'device': {
                 'firmwareVersion': 'UNKNOWN',
                 'hdcpLevel': hdcp_level,
-                'liveManifestTypes': ['PatternTemplate', 'Accumulating', 'Live'],
+                'liveManifestTypes': ['Live'],
                 'playableLiveManifestTypes': playable_live_types,
                 'maxVideoResolution': max_res,
                 'operatingSystem': 'Windows',
                 'supportedStreamingTechnologies': ['DASH'],
                 'streamingTechnologies': {'DASH': dash_common},
-                'thumbnailRepresentations': ['None', 'InManifest'],
+                'thumbnailRepresentations': ['None'],
             },
             'playbackSettingsRequest': pb_settings,
         }
@@ -1161,6 +1157,33 @@ def getPlaybackResources(title_id, streamtype, playback_envelope, useCookie=None
             fb_data = _post_prs(fb_payload)
             if isinstance(fb_data, dict) and fb_data:
                 data = fb_data
+
+    # Fallback for live/linear titles that require Accumulating or DAI if Live-only returns no urlSets
+    for req_key, res_key in (
+        ('livePlaybackUrlsRequest', 'livePlaybackUrls'),
+        ('liveLinearPlaybackUrlsRequest', 'liveLinearPlaybackUrls'),
+    ):
+        if isinstance(data, dict) and req_key in payload and not data.get('globalError') and not data.get('error'):
+            lr = data.get(res_key) or {}
+            if not lr.get('error') and not (lr.get('result') or {}).get('urlSets'):
+                Log(f'{res_key} returned no urlSets for Live-only; falling back to Accumulating/DAI', Log.WARNING)
+                fb_payload = deepcopy(payload)
+                dev = fb_payload[req_key]['device']
+                dev['playableLiveManifestTypes'] = {
+                    mtype: {
+                        'daiSettings': {
+                            'supportsDai': 'supported',
+                            'supportedDaiFeatures': {'supportsEmbeddedTrickplay': 'supported'},
+                        },
+                        'embeddedTrickplaySettings': {'supportsEmbeddedTrickplay': 'supported'},
+                    }
+                    for mtype in ('Accumulating', 'Live')
+                }
+                if 'liveManifestTypes' in dev:
+                    dev['liveManifestTypes'] = ['Accumulating', 'Live']
+                fb_data = _post_prs(fb_payload)
+                if isinstance(fb_data, dict) and fb_data:
+                    data = fb_data
 
     if not data or not isinstance(data, dict):
         return False, 'HTTP Error', drm_url

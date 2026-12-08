@@ -455,7 +455,7 @@ def PlayVideo(name, asin, adultstr, streamtype, forcefb=0):
         bypassproxy = (not _g.use_mpd_proxy) or (streamtype > 1)
         vMT = ['Feature', 'Trailer', 'LiveStreaming', 'LiveStreaming'][min(streamtype, 3)]
         dRes = 'PlaybackUrls' if streamtype > 1 else 'PlaybackUrls,SubtitleUrls,ForcedNarratives,TransitionTimecodes'
-        opt = '&liveManifestType=accumulating,live&playerType=xp&playerAttributes={"frameRate":"HFR"}&deviceFrameRateOverride=High' if streamtype > 1 else ''
+        opt = '&liveManifestType=live&playerType=xp&playerAttributes={"frameRate":"HFR"}&deviceFrameRateOverride=High' if streamtype > 1 else ''
 
         resolved_tid = asin
         resource_type = None
@@ -896,7 +896,7 @@ class _AmazonPlayer(xbmc.Player):
     def onPlayBackSeek(self, time, seekOffset):
         cur_sub = jsonRPC('Player.GetProperties', 'currentsubtitle', param={'playerid': 1})
         Log(f'Seeking / Current Subtitle: {cur_sub}', Log.DEBUG)
-        if cur_sub:
+        if isinstance(cur_sub, dict) and 'index' in cur_sub:
             jsonRPC('Player.SetSubtitle', param={'playerid': 1, 'subtitle': cur_sub['index']})
 
     def updateStream(self):

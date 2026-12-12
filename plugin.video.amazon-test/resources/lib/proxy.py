@@ -73,7 +73,7 @@ _RE_MPD_SEG_MEDIA_ROOT = re.compile(r'(<SegmentTemplate\b[^>]*\bmedia=")/')
 _RE_MPD_SEG_INIT_ROOT = re.compile(r'(<SegmentTemplate\b[^>]*\binitialization=")/')
 _RE_MPD_BASEURL_REL = re.compile(r'<BaseURL>(?![a-z]+:|//|/)')
 _RE_MPD_BASEURL_ROOT = re.compile(r'<BaseURL>/([^<]*)</BaseURL>')
-_RE_MPD_DEFAULT_KID = re.compile(r'\b(?:[A-Za-z0-9_-]+:)?default_KID="([^"]+)"', flags=re.IGNORECASE)
+_RE_MPD_DEFAULT_KID = re.compile(r'default_KID="([^"]+)"', flags=re.IGNORECASE)
 
 
 def _is_safe_upstream_url(endpoint):
@@ -468,25 +468,72 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
         mime_type = attrs.get('mimeType', '')
         return attrs.get('contentType') == 'audio' or mime_type.startswith('audio/') or 'audioTrackId' in attrs
 
-    def _SelectAudioRepresentationsText(self, adaptation_tag, adaptation_body):
-        if self._representation_re is None:
+    @staticmethod
+    def _FindTagSpans(text, tag_name):
+        prefix = f'<{tag_name}'
+        prefix_len = len(prefix)
+        close_tag = f'</{tag_name}>'
+        close_len = len(close_tag)
+        spans = []
+        pos = 0
+        text_len = len(text)
+        while True:
+            start = text.find(prefix, pos)
+            if start == -1:
+                break
+            next_idx = start + prefix_len
+            if next_idx < text_len and text[next_idx] not in (' ', '\t', '\r', '\n', '>', '/'):
+                pos = next_idx
+                continue
+            tag_close = text.find('>', next_idx)
+            if tag_close == -1:
+                break
+            if tag_close > start and text[tag_close - 1] == '/':
+                pos = tag_close + 1
+                continue
+            body_start = tag_close + 1
+            end_tag = text.find(close_tag, body_start)
+            if end_tag == -1:
+                pos = body_start
+                continue
+            end = end_tag + close_len
+            spans.append((start, body_start, end_tag, end))
+            pos = end
+        return spans
+
+    @staticmethod
+    def _BuildFilteredAudioBody(adaptation_body, rep_spans, kept_spans):
+        if len(kept_spans) == len(rep_spans):
+            return adaptation_body
+        kept_set = set(kept_spans)
+        body_parts = []
+        body_last = 0
+        for r_start, _, _, r_end in rep_spans:
+            body_parts.append(adaptation_body[body_last:r_start])
+            if (r_start, r_end) in kept_set:
+                body_parts.append(adaptation_body[r_start:r_end])
+            body_last = r_end
+        body_parts.append(adaptation_body[body_last:])
+        return ''.join(body_parts)
+
+    def _SelectAudioRepresentationsText(self, adaptation_tag, adaptation_body, build_body=True):
+        if self._atmos_re is None:
             import re
-            self.__class__._representation_re = re.compile(r'<Representation\b[^>]*>.*?</Representation>', flags=re.DOTALL)
             self.__class__._atmos_re = re.compile(r'<SupplementalProperty\b[^>]*value="JOC"[^>]*>')
-        representations = list(self._representation_re.finditer(adaptation_body))
-        if not representations:
-            return [], 0, 0, False, 0, adaptation_body
+        rep_spans = self._FindTagSpans(adaptation_body, 'Representation')
+        if not rep_spans:
+            return [], 0, 0, False, 0, (adaptation_body if build_body else (rep_spans, ()))
 
         prefer_atmos = self._prefer_atmos
         candidates = []
         found_atmos = False
         set_codecs = self._ParseTagAttributes(adaptation_tag).get('codecs', '').lower()
 
-        for match in representations:
-            rep = match.group(0)
-            attrs = self._ParseTagAttributes(rep[:rep.find('>') + 1])
+        for r_start, r_body_start, _, r_end in rep_spans:
+            attrs = self._ParseTagAttributes(adaptation_body[r_start:r_body_start])
             bitrate = int(attrs.get('bandwidth', '0') or 0)
-            atmos = self._atmos_re.search(rep) is not None
+            rep = adaptation_body[r_start:r_end]
+            atmos = ('JOC' in rep) and (self._atmos_re.search(rep) is not None)
             codecs = (attrs.get('codecs', '') or set_codecs).lower()
             codec_rank = 2 if 'ec-3' in codecs else 1 if 'ac-3' in codecs else 0
 
@@ -498,33 +545,28 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
                 continue
 
             candidates.append({
-                'match': match,
+                'span': (r_start, r_end),
                 'bitrate': bitrate,
                 'atmos': atmos,
                 'codec_rank': codec_rank,
             })
 
         if not candidates:
-            return [], 0, 0, False, 0, adaptation_body
+            return [], 0, 0, False, 0, (adaptation_body if build_body else (rep_spans, ()))
 
         kept = [item for item in candidates if item['bitrate'] >= self._min_audio_keep_bitrate]
         if not kept:
             kept = [max(candidates, key=lambda item: (item['codec_rank'], item['bitrate']))]
 
-        kept.sort(key=lambda item: item['match'].start())
+        kept.sort(key=lambda item: item['span'][0])
         bitrates = [item['bitrate'] for item in kept]
         best_codec_rank = max(item['codec_rank'] for item in kept)
-        kept_ranges = {(item['match'].start(), item['match'].end()) for item in kept}
-        body_parts = []
-        body_last = 0
-        for rep_match in representations:
-            body_parts.append(adaptation_body[body_last:rep_match.start()])
-            if (rep_match.start(), rep_match.end()) in kept_ranges:
-                body_parts.append(rep_match.group(0))
-            body_last = rep_match.end()
-        body_parts.append(adaptation_body[body_last:])
-        filtered_body = ''.join(body_parts)
-        return kept, min(bitrates), max(bitrates), any(item['atmos'] for item in kept), best_codec_rank, filtered_body
+        kept_spans = [item['span'] for item in kept]
+        body_or_spans = (
+            self._BuildFilteredAudioBody(adaptation_body, rep_spans, kept_spans)
+            if build_body else (rep_spans, kept_spans)
+        )
+        return kept, min(bitrates), max(bitrates), any(item['atmos'] for item in kept), best_codec_rank, body_or_spans
 
     def _AudioSetScore(self, max_bitrate, atmos, codec_rank):
         prefer_atmos = self._prefer_atmos
@@ -536,43 +578,63 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
         return attrs.get('contentType') == 'video' or mime_type.startswith('video/')
 
     @staticmethod
-    def _ExtractAdaptationSetKids(adaptation_xml):
-        return {
-            kid.strip().lower().replace('-', '')
-            for kid in _RE_MPD_DEFAULT_KID.findall(adaptation_xml)
-            if kid.strip()
-        }
+    def _ExtractAdaptationSetKids(adaptation_xml, open_tag=None):
+        kids = set()
+
+        def _collect(fragment):
+            for match in _RE_MPD_DEFAULT_KID.finditer(fragment):
+                pos = match.start()
+                if pos == 0 or fragment[pos - 1] in (' ', '\t', '\r', '\n', ':'):
+                    val = match.group(1).strip().lower().replace('-', '')
+                    if val:
+                        kids.add(val)
+
+        if open_tag is None:
+            tag_end = adaptation_xml.find('>')
+            if tag_end != -1:
+                head = adaptation_xml[:tag_end + 1]
+                if 'default_KID' in head or 'default_kid' in head.lower():
+                    _collect(head)
+        elif 'default_KID' in open_tag or 'default_kid' in open_tag.lower():
+            _collect(open_tag)
+
+        pos = 0
+        while True:
+            cp = adaptation_xml.find('ContentProtection', pos)
+            if cp == -1:
+                break
+            if cp > 0 and adaptation_xml[cp - 1] in ('<', ':'):
+                end_gt = adaptation_xml.find('>', cp + 17)
+                if end_gt == -1:
+                    break
+                _collect(adaptation_xml[cp:end_gt + 1])
+                pos = end_gt + 1
+            else:
+                pos = cp + 17
+        return kids
 
     def _AlterPeriodAudio(self, period_data):
-        import re
-
         # Read the settings once: every access creates a new xbmcaddon.Addon(), which is very slow on some devices
         self._prefer_atmos = self.server._s.enable_atmos is not False
         kodi_version = self.server._s._g.KodiVersion
 
-        if self._adaptation_set_re is None:
-            self.__class__._adaptation_set_re = re.compile(r'<AdaptationSet\b[^>]*>.*?</AdaptationSet>', flags=re.DOTALL)
         chosen_langs = {
             lang.strip()
             for lang in getConfig('audio_langs', 'all').split(',')
             if lang.strip()
         }
         allow_all = not chosen_langs or 'all' in chosen_langs
-        matches = list(self._adaptation_set_re.finditer(period_data))
+        spans = self._FindTagSpans(period_data, 'AdaptationSet')
         video_kids = set()
         all_infos = []
         infos = []
 
-        for index, match in enumerate(matches):
-            full = match.group(0)
-            tag_end = full.find('>') + 1
-            if tag_end <= 0:
-                continue
-            set_tag = full[:tag_end]
-            set_body = full[tag_end:-16]  # len('</AdaptationSet>') == 16
+        for index, (s_start, s_body_start, s_body_end, _) in enumerate(spans):
+            set_tag = period_data[s_start:s_body_start]
+            set_body = period_data[s_body_start:s_body_end]
             attrs = self._ParseTagAttributes(set_tag)
             if self._IsVideoAdaptationSetTag(attrs):
-                video_kids.update(self._ExtractAdaptationSetKids(full))
+                video_kids.update(self._ExtractAdaptationSetKids(set_body, set_tag))
                 continue
             if not self._IsAudioAdaptationSetTag(attrs):
                 continue
@@ -586,16 +648,17 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
                 continue
 
             base_lang = self.split_lang(track_lang)
-            kept_representations, min_bitrate, max_bitrate, best_atmos, codec_rank, filtered_body = self._SelectAudioRepresentationsText(set_tag, set_body)
+            kept_representations, min_bitrate, max_bitrate, best_atmos, codec_rank, span_data = self._SelectAudioRepresentationsText(set_tag, set_body, build_body=False)
             if not kept_representations:
                 continue
 
+            rep_spans, kept_spans = span_data
             info = {
                 'index': index,
-                'match': match,
                 'tag': set_tag,
+                'body': set_body,
                 'attrs': attrs,
-                'kids': self._ExtractAdaptationSetKids(full),
+                'kids': self._ExtractAdaptationSetKids(set_body, set_tag),
                 'track_id': attrs.get('audioTrackId', track_lang),
                 'track_lang': track_lang,
                 'track_kind': track_kind,
@@ -605,7 +668,8 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
                 'max_bitrate': max_bitrate,
                 'best_atmos': best_atmos,
                 'codec_rank': codec_rank,
-                'filtered_body': filtered_body,
+                'rep_spans': rep_spans,
+                'kept_spans': kept_spans,
             }
             all_infos.append(info)
 
@@ -657,8 +721,8 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
         audio_indexes = {info['index'] for info in all_infos}
         result = []
         last = 0
-        for index, match in enumerate(matches):
-            result.append(period_data[last:match.start()])
+        for index, (s_start, _, _, s_end) in enumerate(spans):
+            result.append(period_data[last:s_start])
             info = selected_indexes.get(index)
             if info is not None:
                 new_lang = self._AdjustLocale(info['track_lang'], lang_count[info['base_lang']])
@@ -681,10 +745,11 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
                 set_tag = self._UpdateTagAttributes(info['tag'], updates, removals)
                 if self._log_audio_selection_details:
                     Log(f'[PS] Audio AdaptationSet attrs: {self._ParseTagAttributes(set_tag)}', Log.DEBUG)
-                result.append(f'{set_tag}{info["filtered_body"]}</AdaptationSet>')
+                filtered_body = self._BuildFilteredAudioBody(info['body'], info['rep_spans'], info['kept_spans'])
+                result.append(f'{set_tag}{filtered_body}</AdaptationSet>')
             elif index not in audio_indexes:
-                result.append(match.group(0))
-            last = match.end()
+                result.append(period_data[s_start:s_end])
+            last = s_end
 
         result.append(period_data[last:])
         return ''.join(result)
@@ -875,24 +940,29 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
             mpd = raw_mpd.decode(r.encoding, errors='replace')
 
             def _rebase(data):
-                data = _RE_MPD_ROLE_SELF.sub('', data)
-                data = _RE_MPD_ROLE_PAIR.sub('', data)
-                data = _RE_MPD_BASEURL_ROOT.sub(rf'<BaseURL>{rooturl}/\1</BaseURL>', data)
-                data = _RE_MPD_BASEURL_REL.sub('<BaseURL>' + baseurl, data)
-                data = _RE_MPD_SEG_MEDIA_REL.sub(r'\1' + baseurl, data)
-                data = _RE_MPD_SEG_INIT_REL.sub(r'\1' + baseurl, data)
-                data = _RE_MPD_SEG_MEDIA_ROOT.sub(r'\1' + rooturl + '/', data)
-                data = _RE_MPD_SEG_INIT_ROOT.sub(r'\1' + rooturl + '/', data)
+                if '<Role' in data:
+                    data = _RE_MPD_ROLE_SELF.sub('', data)
+                    data = _RE_MPD_ROLE_PAIR.sub('', data)
+                if '<BaseURL' in data:
+                    data = _RE_MPD_BASEURL_ROOT.sub(rf'<BaseURL>{rooturl}/\1</BaseURL>', data)
+                    data = _RE_MPD_BASEURL_REL.sub('<BaseURL>' + baseurl, data)
+                if '<SegmentTemplate' in data:
+                    data = _RE_MPD_SEG_MEDIA_REL.sub(r'\1' + baseurl, data)
+                    data = _RE_MPD_SEG_INIT_REL.sub(r'\1' + baseurl, data)
+                    data = _RE_MPD_SEG_MEDIA_ROOT.sub(r'\1' + rooturl + '/', data)
+                    data = _RE_MPD_SEG_INIT_ROOT.sub(r'\1' + rooturl + '/', data)
                 return data
 
             Log('[PS] Altering audio <AdaptationSet>s', Log.DEBUG)
             parts = []
             last = 0
-            for period in _RE_MPD_PERIOD.finditer(mpd):
-                parts.append(_rebase(mpd[last:period.start()]))
-                period_open, period_body, period_close = period.groups()
+            for p_start, p_body_start, p_body_end, p_end in self._FindTagSpans(mpd, 'Period'):
+                parts.append(_rebase(mpd[last:p_start]))
+                period_open = mpd[p_start:p_body_start]
+                period_body = mpd[p_body_start:p_body_end]
+                period_close = mpd[p_body_end:p_end]
                 parts.append(_rebase(period_open + self._AlterPeriodAudio(period_body) + period_close))
-                last = period.end()
+                last = p_end
             parts.append(_rebase(mpd[last:]))
             mpd = ''.join(parts)
 

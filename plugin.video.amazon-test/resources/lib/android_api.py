@@ -4,9 +4,11 @@ import re
 import time
 import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from copy import deepcopy
-from threading import Thread
+from threading import Lock
 from urllib.parse import quote_plus, urlencode, parse_qs
+from urllib.request import ProxyHandler, Request, build_opener
 
 import xbmcgui, xbmc, xbmcplugin
 
@@ -35,23 +37,35 @@ class PrimeVideo(Singleton):
         self.days_since_epoch = lambda: int(time.time() / 86400)
         self.prime = ''
         self.def_ps = 20
-        self.lang = loadUser('lang')
         self.def_dtid = self._g.dtid_android
+        self._series_locks_guard = Lock()
+        self._series_locks = {}
+        self.lang = ''
+        self._active_did = ''
+        self.defparam = ''
+        self.configure_runtime()
+
+    def configure_runtime(self, lang=None):
+        new_lang = lang if lang else loadUser('lang')
+        new_did = self._g.deviceID
+        if new_lang == self.lang and new_did == self._active_did and self.defparam:
+            return
+        self.lang = new_lang
+        self._active_did = new_did
         self.defparam = f'deviceTypeID={self.def_dtid}' \
                         '&firmware=fmw:22-app:3.0.351.3955' \
                         '&softwareVersion=351' \
                         '&priorityLevel=2' \
                         '&format=json' \
                         '&featureScheme=mobile-android-features-v13-hdr' \
-                        f'&deviceID={self._g.deviceID}' \
+                        f'&deviceID={new_did}' \
                         '&version=1' \
                         '&screenWidth=sw1600dp' \
-                        f'&osLocale={self.lang}&uxLocale={self.lang}' \
+                        f'&osLocale={new_lang}&uxLocale={new_lang}' \
                         '&supportsPKMZ=false' \
                         '&isLiveEventsV2OverrideEnabled=true' \
                         '&swiftPriorityLevel=critical' \
                         '&supportsCategories=true'
-        self._art_thread = Thread(target=self.processMissing)
 
     def BrowseRoot(self):
         cm_wl = [(getString(30185) % 'Watchlist', f'RunPlugin({self._g.pluginid}?mode=getPage&url={self._g.watchlist}&export=1)')]
@@ -109,7 +123,7 @@ class PrimeVideo(Singleton):
             cm.append((getString(30186), 'UpdateLibrary(video)'))
         return cm
 
-    def getPage(self, page='home', params='&pageType=home&pageId=home', pagenr=1, root=False, export=0):
+    def getPage(self, page='home', params='&pageType=home&pageId=home', pagenr=1, root=False, export=0, silent=False):
         url_path = ['', '/cdp/mobile/getDataByTransform/v1/', '/cdp/switchblade/android/getDataByJvmTransform/v1/']
         url_dict = {'home': {'p': 2, 'js': 'dv-android/landing/initial/v1.kt', 'q': ''},
                     'landing': {'p': 2, 'js': 'dv-android/landing/initial/v1.kt', 'q': '&removeFilters=false'},
@@ -138,14 +152,18 @@ class PrimeVideo(Singleton):
             url = url.replace('initial', 'next') if 'initial' in url and 'startIndex' in query_dict else url
             if url != url_old:
                 col = self.loadCache(quote_plus(params[1:]))
-            resp = getURL(f'{url}?{self.defparam}{params}', useCookie=MechanizeLogin(True), headers=self._g.headers_android)
+            resp = getURL(
+                f'{url}?{self.defparam}{params}',
+                useCookie=MechanizeLogin(True, silent=silent or pagenr == -2),
+                headers=self._g.headers_android,
+            )
         LogJSON(resp)
 
         if export:
             SetupLibrary()
 
         if resp:
-            if self.checkError(resp, export):
+            if self.checkError(resp, export, silent=silent or pagenr == -2):
                 return
             resp = resp.get('resource', resp)
             if col and 'collections' in resp:
@@ -305,11 +323,11 @@ class PrimeVideo(Singleton):
                 self.checkMissing()
         return
 
-    def checkError(self, resp, export):
+    def checkError(self, resp, export, silent=False):
         meta = resp.get('metadata', {})
         if 'errorId' not in meta:
             return False
-        if not export:
+        if not export and not silent:
             self._g.dialog.notification(self._g.__plugin__, getString(30127), xbmcgui.NOTIFICATION_INFO)
             exit()
         return True
@@ -394,6 +412,53 @@ class PrimeVideo(Singleton):
             title = title.lower().replace('?', '').replace('omu', '').split('(')[0].split('[')[0]
         return title.strip()
 
+    def _should_proxy_art(self, infoLabels, contentType):
+        if not self._s.proxyaddress or contentType not in ('movie', 'seasonslist', 'season'):
+            return False
+        if contentType == 'movie':
+            return bool((self._s.tmdb_art == 1 and not infoLabels.get('fanart')) or self._s.tmdb_art > 1 or not infoLabels.get('thumb'))
+        return bool((self._s.tvdb_art == 1 and not infoLabels.get('fanart')) or self._s.tvdb_art > 1 or not infoLabels.get('fanart') or not infoLabels.get('poster'))
+
+    def _build_art_proxy_url(self, proxy_addr, asins, season, contentType, field, series_asin='', fallback=''):
+        params = {
+            'mid': self._g.MarketID,
+            'asin': asins,
+            's': str(season),
+            'ct': contentType,
+            'f': field,
+        }
+        if series_asin:
+            params['sa'] = series_asin
+        if fallback:
+            params['fb'] = fallback
+        return f'http://{proxy_addr}/art?{urlencode(params)}'
+
+    def _get_series_lock(self, seriesasin):
+        key = (self._g.MarketID, seriesasin)
+        with self._series_locks_guard:
+            lock = self._series_locks.get(key)
+            if lock is None:
+                if len(self._series_locks) >= 256:
+                    self._series_locks.clear()
+                lock = Lock()
+                self._series_locks[key] = lock
+            return lock
+
+    def _has_missing_items(self):
+        with self._dbLock:
+            row = self._db.execute(
+                'SELECT 1 FROM miss WHERE market_id = ? LIMIT 1',
+                (self._g.MarketID,)
+            ).fetchone()
+        return row is not None
+
+    def _wake_art_service(self, proxy_addr):
+        url = f'http://{proxy_addr}/artwake?{urlencode({"mid": self._g.MarketID})}'
+        opener = build_opener(ProxyHandler({}))
+        req = Request(url, method='GET')
+        with opener.open(req, timeout=0.5) as resp:
+            return 200 <= resp.status < 300
+
     def getArtandInfo(self, infoLabels, contentType, item):
         infoLabels = self.getMedia(item, infoLabels)
         if not self._s.preload_seasons:
@@ -403,6 +468,7 @@ class PrimeVideo(Singleton):
         series = contentType == 'season' and self._s.disptvshow
         series_art = season > -1 and self._s.useshowfanart and self._s.tvdb_art != 0
         extra = f' and season = {season}' if season > -2 else ''
+        miss_queued = False
         with self._dbLock:
             for asin in asins.split(','):
                 j = None
@@ -420,18 +486,25 @@ class PrimeVideo(Singleton):
                         infoLabels['fanart'] = j['fanart']
                     if 'banner' in j:
                         infoLabels['banner'] = j['banner']
-                    infoLabels.update({k: v for k, v in j.items() if k not in ['poster', 'fanart', 'banner', 'settings', 'title', 'isPrime']})
+                    skip_keys = {'poster', 'fanart', 'banner', 'settings', 'title', 'isPrime'}
+                    if 'poster' in j and contentType != 'episode':
+                        skip_keys.add('thumb')
+                    infoLabels.update({k: v for k, v in j.items() if k not in skip_keys})
                 if (series_art and result) or series and 'seriesasin' in infoLabels:
                     result = self._db.execute(
                         'SELECT info FROM art WHERE market_id = ? AND asin LIKE (?) AND season = -1',
                         (self._g.MarketID, '%' + infoLabels['seriesasin'] + '%')
                     ).fetchone()
                     if result:
-                        j = {k: v for k, v in json.loads(result[0]).items() if v != self._g.na or v is None}
+                        j = {k: v for k, v in json.loads(result[0]).items() if v != self._g.na and v is not None}
                         if 'fanart' in j and series_art:
                             infoLabels['fanart'] = j['fanart']
                         if series:
-                            infoLabels.update({k: v for k, v in j.items() if k not in ['settings', 'title', 'isPrime']})
+                            skip_series = {'settings', 'title', 'isPrime'}
+                            if 'poster' in j:
+                                infoLabels['thumb'] = j['poster']
+                                skip_series.add('thumb')
+                            infoLabels.update({k: v for k, v in j.items() if k not in skip_series})
                 if j is not None:
                     return infoLabels
 
@@ -448,13 +521,30 @@ class PrimeVideo(Singleton):
                         'INSERT OR IGNORE INTO miss (market_id, asins, title, year, content, info) VALUES (?, ?, ?, ?, ?, ?)',
                         (self._g.MarketID, asins, title, infoLabels['year'], contentType, json.dumps(il))
                     )
+                miss_queued = True
+
+        if miss_queued and self._should_proxy_art(infoLabels, contentType):
+            proxy_addr = self._s.proxyaddress
+            series_asin = infoLabels.get('seriesasin', '')
+            orig_thumb = infoLabels.get('thumb') or ''
+            orig_poster = infoLabels.get('poster') or orig_thumb
+            orig_fanart = infoLabels.get('fanart') or ''
+            infoLabels['thumb'] = self._build_art_proxy_url(proxy_addr, asins, season, contentType, 'thumb', series_asin, orig_thumb)
+            infoLabels['poster'] = self._build_art_proxy_url(proxy_addr, asins, season, contentType, 'poster', series_asin, orig_poster)
+            infoLabels['fanart'] = self._build_art_proxy_url(proxy_addr, asins, season, contentType, 'fanart', series_asin, orig_fanart)
         return infoLabels
 
     def checkMissing(self):
-        # xbmc.executebuiltin('RunPlugin(%s?mode=processMissing)' % self._g.pluginid)
-        if not self._art_thread.is_alive():
-            self._art_thread = Thread(target=self.processMissing)
-            self._art_thread.start()
+        if not self._has_missing_items():
+            return
+        proxy_addr = self._s.proxyaddress
+        if proxy_addr:
+            try:
+                if self._wake_art_service(proxy_addr):
+                    return
+            except Exception as exc:
+                Log(f'Art service wake failed, falling back to RunPlugin: {exc}', Log.DEBUG)
+        xbmc.executebuiltin(f'RunPlugin({self._g.pluginid}?mode=processMissing)')
 
     def processMissing(self):
         Log('Starting Fanart Update')
@@ -473,7 +563,10 @@ class PrimeVideo(Singleton):
                     )
 
             if len(rows) == 1:
-                self.retrieveArtWork(*rows[0])
+                try:
+                    self.retrieveArtWork(*rows[0])
+                except Exception as exc:
+                    Log(f'retrieveArtWork worker error: {exc}', Log.WARNING)
             else:
                 with ThreadPoolExecutor(max_workers=min(3, len(rows))) as executor:
                     futures = [executor.submit(self.retrieveArtWork, *row) for row in rows]
@@ -496,7 +589,9 @@ class PrimeVideo(Singleton):
         if not asins:
             return
         if not il:
-            item = self.getPage('details', 'itemId=' + asins, -2)
+            item = self.getPage('details', 'itemId=' + asins, -2, silent=True)
+            if not item:
+                return
         if item and 'selectedSeason' in item:
             il = self.getInfos(item['selectedSeason'], item, True)
             if len(item.get('seasons', 0)) > 1 and contentType != 'seasonslist' and self._s.preload_all_seasons:
@@ -522,51 +617,54 @@ class PrimeVideo(Singleton):
 
         if contentType == 'movie' and ((self._s.tmdb_art == 1 and il.get('fanart') is None) or self._s.tmdb_art > 1):
             il.update(aw.getTMDBImages(title, year=year)[0])
-        if 'season' in contentType and ((self._s.tvdb_art == 1 and il.get('fanart') is None) or self._s.tvdb_art > 1):
-            if seriesasin and season_number > -1:
-                with self._dbLock:
-                    result = self._db.execute(
-                        'SELECT art FROM seasons WHERE market_id = ? AND seriesasin LIKE (?) AND season = (?)',
-                        (self._g.MarketID, '%' + seriesasin + '%', season_number)
-                    ).fetchone()
-                    if result:
-                        artwork = {season_number: json.loads(result[0])}
-                        with self._db:
-                            self._db.execute(
-                                'DELETE FROM seasons WHERE market_id = ? AND seriesasin LIKE (?) AND season = (?)',
-                                (self._g.MarketID, '%' + seriesasin + '%', season_number)
-                            )
-            if not artwork:
-                year = None if season_number > 1 else year
-                artwork = aw.getTVDBImages(self.cleanTitle(il.get('tvshowtitle', title), True), year)
-            il.update(artwork.get(season_number, {}))
 
-        with self._dbLock:
-            with self._db:
-                if 'season' in contentType and seriesasin:
-                    existing_series = self._db.execute(
-                        'SELECT asin FROM art WHERE market_id = ? AND asin LIKE (?)',
-                        (self._g.MarketID, '%' + seriesasin + '%')
-                    ).fetchall()
-                    if len(existing_series) == 0:
-                        s_il = deepcopy(il)
-                        s_il['title'] = il.get('tvshowtitle', title)
-                        s_il.update(artwork.get(-1, {}))
-                        self._db.execute(
-                            'INSERT OR IGNORE INTO art (market_id, asin, season, info, date) VALUES (?, ?, ?, ?, ?)',
-                            (self._g.MarketID, seriesasin, -1, json.dumps(s_il), self.days_since_epoch())
-                        )
-                        if artwork:
-                            for s, data in artwork.items():
-                                if s > 0 and s != season_number:
-                                    self._db.execute(
-                                        'INSERT OR IGNORE INTO seasons (market_id, seriesasin, season, art) VALUES (?, ?, ?, ?)',
-                                        (self._g.MarketID, seriesasin, s, json.dumps(data))
-                                    )
-                self._db.execute(
-                    'INSERT OR IGNORE INTO art (market_id, asin, season, info, date) VALUES (?, ?, ?, ?, ?)',
-                    (self._g.MarketID, asins, season_number, json.dumps(il), self.days_since_epoch())
-                )
+        series_lock = self._get_series_lock(seriesasin) if ('season' in contentType and seriesasin) else nullcontext()
+        with series_lock:
+            if 'season' in contentType and ((self._s.tvdb_art == 1 and il.get('fanart') is None) or self._s.tvdb_art > 1):
+                if seriesasin and season_number > -1:
+                    with self._dbLock:
+                        result = self._db.execute(
+                            'SELECT art FROM seasons WHERE market_id = ? AND seriesasin LIKE (?) AND season = (?)',
+                            (self._g.MarketID, '%' + seriesasin + '%', season_number)
+                        ).fetchone()
+                        if result:
+                            artwork = {season_number: json.loads(result[0])}
+                            with self._db:
+                                self._db.execute(
+                                    'DELETE FROM seasons WHERE market_id = ? AND seriesasin LIKE (?) AND season = (?)',
+                                    (self._g.MarketID, '%' + seriesasin + '%', season_number)
+                                )
+                if not artwork:
+                    year = None if season_number > 1 else year
+                    artwork = aw.getTVDBImages(self.cleanTitle(il.get('tvshowtitle', title), True), year)
+                il.update(artwork.get(season_number, {}))
+
+            with self._dbLock:
+                with self._db:
+                    if 'season' in contentType and seriesasin:
+                        existing_series = self._db.execute(
+                            'SELECT asin FROM art WHERE market_id = ? AND asin LIKE (?)',
+                            (self._g.MarketID, '%' + seriesasin + '%')
+                        ).fetchall()
+                        if len(existing_series) == 0:
+                            s_il = deepcopy(il)
+                            s_il['title'] = il.get('tvshowtitle', title)
+                            s_il.update(artwork.get(-1, {}))
+                            self._db.execute(
+                                'INSERT OR IGNORE INTO art (market_id, asin, season, info, date) VALUES (?, ?, ?, ?, ?)',
+                                (self._g.MarketID, seriesasin, -1, json.dumps(s_il), self.days_since_epoch())
+                            )
+                            if artwork:
+                                for s, data in artwork.items():
+                                    if s > 0 and s != season_number:
+                                        self._db.execute(
+                                            'INSERT OR IGNORE INTO seasons (market_id, seriesasin, season, art) VALUES (?, ?, ?, ?)',
+                                            (self._g.MarketID, seriesasin, s, json.dumps(data))
+                                        )
+                    self._db.execute(
+                        'INSERT OR IGNORE INTO art (market_id, asin, season, info, date) VALUES (?, ?, ?, ?, ?)',
+                        (self._g.MarketID, asins, season_number, json.dumps(il), self.days_since_epoch())
+                    )
 
     @staticmethod
     def getAsins(content, crIL=True):

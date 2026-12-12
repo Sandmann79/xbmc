@@ -99,6 +99,19 @@ def _is_safe_upstream_url(endpoint):
         return False
 
 
+def _is_safe_redirect_url(endpoint):
+    """Validiert Ziel-URLs für Artwork-Redirects (nur http/https ohne Header-Injection)."""
+    if not endpoint or not isinstance(endpoint, str):
+        return False
+    if '\r' in endpoint or '\n' in endpoint:
+        return False
+    try:
+        parsed = urlparse(endpoint)
+        return parsed.scheme in ('http', 'https') and bool(parsed.netloc)
+    except Exception:
+        return False
+
+
 class ProxyHTTPD(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     timeout = 10  # Prevent hung local Keep-Alive sockets from blocking handler threads forever
@@ -321,6 +334,68 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
             Log('[PS] Invalid request received', Log.DEBUG)
             self.send_error(501, 'Invalid request')
 
+    def _SendHeaderOnly(self, code, headers):
+        headers = dict(headers)
+        headers['Connection'] = 'close'
+        self.close_connection = True
+        try:
+            self._SendHeaders(code, headers)
+        except OSError as exc:
+            Log(f'[PS] Client disconnected while sending headers: {exc}', Log.DEBUG)
+
+    def _ServeArt(self):
+        parsed = urlparse(self.path)
+        params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        market_id = params.get('mid', '')
+        asin = params.get('asin', '')
+        field = params.get('f', 'thumb')
+        content_type = params.get('ct', '')
+        series_asin = params.get('sa', '')
+        fallback = params.get('fb', '')
+        try:
+            season = int(params.get('s', '-2'))
+        except (ValueError, TypeError):
+            season = -2
+
+        coordinator = getattr(self.server, 'art_coordinator', None)
+        if coordinator is not None and market_id and asin:
+            target = coordinator.resolve_field(
+                market_id,
+                asin,
+                field,
+                season=season,
+                content_type=content_type,
+                series_asin=series_asin,
+                fallback=fallback,
+            )
+        else:
+            target = fallback
+
+        if _is_safe_redirect_url(target):
+            self._SendHeaderOnly(302, {'Location': target, 'Content-Length': '0', 'Cache-Control': 'no-store'})
+        else:
+            self._SendHeaderOnly(404, {'Content-Length': '0', 'Cache-Control': 'no-store'})
+
+    def _WakeArtWorker(self):
+        parsed = urlparse(self.path)
+        params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        market_id = params.get('mid', '')
+        coordinator = getattr(self.server, 'art_coordinator', None)
+        if coordinator is not None:
+            coordinator.wake(market_id)
+        self._SendHeaderOnly(204, {'Cache-Control': 'no-store'})
+
+    def do_HEAD(self):
+        """Respond to HEAD requests"""
+        path, headers, data = self._ParseBaseRequest('HEAD')
+        if None is path: return
+
+        if ('art' == path[0]) and (1 == len(path)):
+            self._ServeArt()
+        else:
+            Log('[PS] Invalid HEAD request received', Log.DEBUG)
+            self.send_error(501, 'Invalid request')
+
     def do_GET(self):
         """Respond to GET requests"""
         path, headers, data = self._ParseBaseRequest('GET')
@@ -330,6 +405,10 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
             self._AlterMPD(unquote(path[1]), headers, data)
         elif ('subtitles' == path[0]) and (3 == len(path)):
             self._TranscodeSubtitle(unquote(path[1]), headers, data, path[2])
+        elif ('art' == path[0]) and (1 == len(path)):
+            self._ServeArt()
+        elif ('artwake' == path[0]) and (1 == len(path)):
+            self._WakeArtWorker()
         else:
             Log('[PS] Invalid request received', Log.DEBUG)
             self.send_error(501, 'Invalid request')
@@ -877,9 +956,10 @@ class ProxyTCPD(ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, settings):
+    def __init__(self, settings, art_coordinator=None):
         """ Initialisation of the Proxy TCP server """
         self._s = settings  # Make settings available to the RequestHandler
+        self.art_coordinator = art_coordinator
         self.token = secrets.token_urlsafe(32)
         writeConfig('proxytoken', self.token)
 

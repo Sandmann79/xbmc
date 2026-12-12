@@ -158,6 +158,8 @@ class Globals(Singleton):
         if cur_pv is None or not isinstance(cur_pv, PrimeVideo) or getattr(cur_pv, '_active_mid', None) != mid:
             self._globals['pv'] = PrimeVideo(self, _s)
             self._globals['pv']._active_mid = mid
+        if hasattr(self._globals['pv'], 'configure_runtime'):
+            self._globals['pv'].configure_runtime()
 
 
 class Settings(Singleton):
@@ -372,13 +374,16 @@ def get_user_lang(cj=None, iso6392=False):
     from .users import loadUser
     from .l10n import datetimeParser as dtp
     _s = Settings()
-    if cj is None:
-        cj = MechanizeLogin()
-    l = loadUser('lang') if _s.data_source == 1 else cj.get('lc-main-av')
+    if _s.data_source == 1:
+        l = loadUser('lang')
+    else:
+        if cj is None:
+            cj = MechanizeLogin()
+        l = cj.get('lc-main-av')
     return dtp.get(l, dtp['en_US'])['iso6392'] if iso6392 else l
 
 
-def MechanizeLogin(preferToken=False):
+def MechanizeLogin(preferToken=False, silent=False):
     _s = Settings()
     if preferToken:
         from .login import getToken
@@ -397,6 +402,9 @@ def MechanizeLogin(preferToken=False):
             return cj
         except:
             pass
+
+    if silent:
+        return False
 
     if _s.data_source == 1 and preferToken and cookie:
         _g = Globals()

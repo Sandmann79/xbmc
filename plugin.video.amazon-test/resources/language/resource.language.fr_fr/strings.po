@@ -404,8 +404,8 @@ msgid "Reset addon home page to default"
 msgstr "Réinitialiser la page d'accueil du module complémentaire par défaut"
 
 msgctxt "#30096"
-msgid "Load season/series infos in the background"
-msgstr "Charge les infos sur la saison/série en arrière-plan."
+msgid "Load metadata in the background"
+msgstr "Charger les métadonnées en arrière-plan"
 
 msgctxt "#30097"
 msgid "Download the info for all seasons"

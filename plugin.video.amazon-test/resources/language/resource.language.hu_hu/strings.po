@@ -405,8 +405,8 @@ msgid "Reset addon home page to default"
 msgstr "Az addon kezdőlapjának visszaállítása alapértelmezett értékre"
 
 msgctxt "#30096"
-msgid "Load season/series infos in the background"
-msgstr "A szezon/sorozat információk betöltése a háttérben"
+msgid "Load metadata in the background"
+msgstr "Metaadatok betöltése a háttérben"
 
 msgctxt "#30097"
 msgid "Download the info for all seasons"

@@ -395,7 +395,7 @@ msgid "Reset addon home page to default"
 msgstr ""
 
 msgctxt "#30096"
-msgid "Load season/series infos in the background"
+msgid "Load metadata in the background"
 msgstr ""
 
 msgctxt "#30097"

@@ -401,8 +401,8 @@ msgid "Reset addon home page to default"
 msgstr "Zresetuj stronę główną dodatku do ustawień domyślnych"
 
 msgctxt "#30096"
-msgid "Load season/series infos in the background"
-msgstr "Pobierz informacje o sezonie/serialu w tle"
+msgid "Load metadata in the background"
+msgstr "Pobieraj metadane w tle"
 
 msgctxt "#30097"
 msgid "Download the info for all seasons"

@@ -403,8 +403,8 @@ msgstr ""
 "Ripristina la pagina iniziale dell'add-on alle impostazioni di fabbrica"
 
 msgctxt "#30096"
-msgid "Load season/series infos in the background"
-msgstr "Carica le info sulla stagione/serie in background."
+msgid "Load metadata in the background"
+msgstr "Carica i metadati in background"
 
 msgctxt "#30097"
 msgid "Download the info for all seasons"

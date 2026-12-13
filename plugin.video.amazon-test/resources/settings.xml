@@ -860,9 +860,6 @@
 					<level>0</level>
 					<default>true</default>
 					<dependencies>
-						<dependency type="enable">
-							<condition operator="is" setting="disptvshow">true</condition>
-						</dependency>
 						<dependency type="visible">
 							<condition operator="is" setting="data_source">1</condition>
 						</dependency>

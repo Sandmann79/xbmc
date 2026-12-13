@@ -60,6 +60,15 @@ _db_lock = threading.RLock()
 _menu_conn = None
 _video_conn = None
 _migrated_paths = set()
+_video_write_seq = 0
+
+
+def _get_data_version(conn):
+    try:
+        row = conn.execute('PRAGMA data_version').fetchone()
+        return int(row[0]) if row else 0
+    except Exception:
+        return 0
 
 
 class _SafeUnpickler(pickle.Unpickler):
@@ -592,41 +601,63 @@ class SQLiteUrn2Gti(MutableMapping):
             )
             self._data = dict(cur.fetchall())
 
+    def refresh(self):
+        with self._lock:
+            cur = self._conn.execute(
+                'SELECT urn, gti FROM urn2gti WHERE market_id = ?',
+                (self._market_id,)
+            )
+            db_data = dict(cur.fetchall())
+            for u in self._deleted:
+                db_data.pop(u, None)
+            db_data.update(self._dirty)
+            self._data = db_data
+
     def __getitem__(self, key):
-        return self._data[key]
+        with self._lock:
+            return self._data[key]
 
     def __setitem__(self, key, value):
-        if self._data.get(key) != value:
-            self._data[key] = value
-            self._dirty[key] = value
-            self._deleted.discard(key)
+        with self._lock:
+            if self._data.get(key) != value:
+                self._data[key] = value
+                self._dirty[key] = value
+                self._deleted.discard(key)
 
     def __delitem__(self, key):
-        del self._data[key]
-        self._dirty.pop(key, None)
-        self._deleted.add(key)
+        with self._lock:
+            del self._data[key]
+            self._dirty.pop(key, None)
+            self._deleted.add(key)
 
     def __iter__(self):
-        return iter(self._data)
+        with self._lock:
+            keys = list(self._data)
+        return iter(keys)
 
     def __len__(self):
-        return len(self._data)
+        with self._lock:
+            return len(self._data)
 
     def __contains__(self, key):
-        return key in self._data
+        with self._lock:
+            return key in self._data
 
     def clear_market(self):
+        global _video_write_seq
         with self._lock:
             with self._conn:
                 self._conn.execute('DELETE FROM urn2gti WHERE market_id = ?', (self._market_id,))
-        self._data.clear()
-        self._dirty.clear()
-        self._deleted.clear()
+            self._data.clear()
+            self._dirty.clear()
+            self._deleted.clear()
+            _video_write_seq += 1
 
     def flush(self):
-        if not self._dirty and not self._deleted:
-            return
+        global _video_write_seq
         with self._lock:
+            if not self._dirty and not self._deleted:
+                return
             with self._conn:
                 if self._deleted:
                     self._conn.executemany(
@@ -640,6 +671,7 @@ class SQLiteUrn2Gti(MutableMapping):
                         [(self._market_id, u, g) for u, g in self._dirty.items()]
                     )
                     self._dirty.clear()
+            _video_write_seq += 1
 
 
 class SQLiteVideoData(MutableMapping):
@@ -657,6 +689,9 @@ class SQLiteVideoData(MutableMapping):
         self._clean_json = {}
         self._missing = set()
         self._deleted = set()
+        with self._lock:
+            self._last_data_version = _get_data_version(self._conn)
+            self._last_write_seq = _video_write_seq
 
     def _fetch_one(self, gti):
         with self._lock:
@@ -665,25 +700,48 @@ class SQLiteVideoData(MutableMapping):
                 (self._market_id, gti)
             )
             row = cur.fetchone()
-        if row is not None:
-            raw = row[0]
-            val = json.loads(raw)
-            self._cache[gti] = val
-            self._clean_json[gti] = raw
-            return val
-        self._missing.add(gti)
-        return None
+            if row is not None:
+                raw = row[0]
+                val = json.loads(raw)
+                self._cache[gti] = val
+                self._clean_json[gti] = raw
+                self._missing.discard(gti)
+                return val
+            self._missing.add(gti)
+            return None
+
+    def sync_if_changed(self):
+        """Aktualisiert urn2gti und verwirft veraltete In-Memory-Einträge bei externen/Hintergrund-Writes."""
+        with self._lock:
+            cur_ver = _get_data_version(self._conn)
+            cur_seq = _video_write_seq
+            if cur_ver == self._last_data_version and cur_seq == self._last_write_seq:
+                return False
+            self._urn2gti.refresh()
+            self._missing.clear()
+            for gti in list(self._cache.keys()):
+                if gti in self._clean_json:
+                    try:
+                        raw = json.dumps(self._cache[gti], separators=(',', ':'))
+                        if raw == self._clean_json[gti]:
+                            del self._cache[gti]
+                            del self._clean_json[gti]
+                    except Exception:
+                        pass
+            self._last_data_version = cur_ver
+            self._last_write_seq = cur_seq
+            return True
 
     def preload(self, keys):
         """Lädt mehrere GTIs in einer einzigen SQLite-Abfrage vor (vermeidet N+1 Queries in Browse)."""
-        to_load = [
-            k for k in keys
-            if k and k != 'urn2gti' and k not in self._cache and k not in self._missing
-        ]
-        if not to_load:
-            return
-        found = set()
         with self._lock:
+            to_load = [
+                k for k in keys
+                if k and k != 'urn2gti' and k not in self._cache and k not in self._missing
+            ]
+            if not to_load:
+                return
+            found = set()
             for i in range(0, len(to_load), 400):
                 chunk = to_load[i:i + 400]
                 placeholders = ','.join(['?'] * len(chunk))
@@ -695,49 +753,54 @@ class SQLiteVideoData(MutableMapping):
                     self._cache[gti] = json.loads(raw)
                     self._clean_json[gti] = raw
                     found.add(gti)
-        for k in to_load:
-            if k not in found:
-                self._missing.add(k)
+            for k in to_load:
+                if k not in found:
+                    self._missing.add(k)
 
     def __getitem__(self, key):
         if key == 'urn2gti':
             return self._urn2gti
-        if key in self._cache:
-            return self._cache[key]
-        if key in self._missing:
-            raise KeyError(key)
-        val = self._fetch_one(key)
-        if val is None:
-            raise KeyError(key)
-        return val
+        with self._lock:
+            if key in self._cache:
+                return self._cache[key]
+            if key in self._missing:
+                raise KeyError(key)
+            val = self._fetch_one(key)
+            if val is None:
+                raise KeyError(key)
+            return val
 
     def __setitem__(self, key, value):
         if key == 'urn2gti':
             if isinstance(value, dict):
-                self._urn2gti.clear()
-                self._urn2gti.update(value)
+                with self._lock:
+                    self._urn2gti.clear()
+                    self._urn2gti.update(value)
             return
-        self._cache[key] = value
-        self._missing.discard(key)
-        self._deleted.discard(key)
+        with self._lock:
+            self._cache[key] = value
+            self._missing.discard(key)
+            self._deleted.discard(key)
 
     def __delitem__(self, key):
         if key == 'urn2gti':
             self._urn2gti.clear_market()
             return
-        self._cache.pop(key, None)
-        self._clean_json.pop(key, None)
-        self._missing.add(key)
-        self._deleted.add(key)
+        with self._lock:
+            self._cache.pop(key, None)
+            self._clean_json.pop(key, None)
+            self._missing.add(key)
+            self._deleted.add(key)
 
     def __contains__(self, key):
         if key == 'urn2gti':
             return True
-        if key in self._cache:
-            return True
-        if key in self._missing:
-            return False
-        return self._fetch_one(key) is not None
+        with self._lock:
+            if key in self._cache:
+                return True
+            if key in self._missing:
+                return False
+            return self._fetch_one(key) is not None
 
     def get(self, key, default=None):
         try:
@@ -753,7 +816,7 @@ class SQLiteVideoData(MutableMapping):
                 (self._market_id,)
             )
             db_keys = {row[0] for row in cur.fetchall()}
-        all_keys = (db_keys | set(self._cache.keys())) - self._deleted
+            all_keys = (db_keys | set(self._cache.keys())) - self._deleted
         for k in all_keys:
             yield k
 
@@ -764,7 +827,7 @@ class SQLiteVideoData(MutableMapping):
                 (self._market_id,)
             )
             count = cur.fetchone()[0]
-        new_in_mem = sum(1 for k in self._cache if k not in self._clean_json)
+            new_in_mem = sum(1 for k in self._cache if k not in self._clean_json)
         return 1 + count + new_in_mem
 
     @staticmethod
@@ -799,30 +862,37 @@ class SQLiteVideoData(MutableMapping):
             return existing
 
     def clear_market(self):
+        global _video_write_seq
         self._urn2gti.clear_market()
         with self._lock:
             with self._conn:
                 self._conn.execute('DELETE FROM videodata WHERE market_id = ?', (self._market_id,))
-        self._cache.clear()
-        self._clean_json.clear()
-        self._missing.clear()
-        self._deleted.clear()
+            self._cache.clear()
+            self._clean_json.clear()
+            self._missing.clear()
+            self._deleted.clear()
+            _video_write_seq += 1
+            self._last_write_seq = _video_write_seq
+            self._last_data_version = _get_data_version(self._conn)
 
     def flush(self):
         """Schreibt ausschließlich geänderte oder neue VideoData-Einträge in die SQLite-DB."""
-        self._urn2gti.flush()
-        now = int(time.time())
-        to_upsert = []
-        for gti, val in list(self._cache.items()):
-            raw = json.dumps(val, separators=(',', ':'))
-            if self._clean_json.get(gti) != raw:
-                to_upsert.append((self._market_id, gti, raw, now))
-                self._clean_json[gti] = raw
-
-        if not to_upsert and not self._deleted:
-            return
-
+        global _video_write_seq
         with self._lock:
+            self._urn2gti.flush()
+            now = int(time.time())
+            to_upsert = []
+            for gti, val in list(self._cache.items()):
+                raw = json.dumps(val, separators=(',', ':'))
+                if self._clean_json.get(gti) != raw:
+                    to_upsert.append((self._market_id, gti, raw, now))
+                    self._clean_json[gti] = raw
+
+            if not to_upsert and not self._deleted:
+                self._last_write_seq = _video_write_seq
+                self._last_data_version = _get_data_version(self._conn)
+                return
+
             with self._conn:
                 if self._deleted:
                     self._conn.executemany(
@@ -835,3 +905,6 @@ class SQLiteVideoData(MutableMapping):
                         'INSERT OR REPLACE INTO videodata (market_id, gti, data_json, updated_at) VALUES (?, ?, ?, ?)',
                         to_upsert
                     )
+            _video_write_seq += 1
+            self._last_write_seq = _video_write_seq
+            self._last_data_version = _get_data_version(self._conn)

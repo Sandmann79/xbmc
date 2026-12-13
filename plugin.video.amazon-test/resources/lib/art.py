@@ -180,14 +180,13 @@ class Artwork:
 
 
 class ArtCoordinator:
-    """Koordiniert Hintergrund-Artwork-Downloads und On-Demand-/art-Anfragen im Service-Prozess."""
+    """Koordiniert Hintergrund-Artwork- und Metadaten-Downloads im Service-Prozess."""
 
     def __init__(self, settings=None, monitor=None):
         self._g = Globals()
         self._s = settings if settings is not None else Settings()
         self._monitor = monitor if monitor is not None else self._g.monitor
-        self._inflight_lock = threading.Lock()
-        self._inflight = {}  # (market_id, asin) -> threading.Event
+        self._wake_lock = threading.Lock()
         self._provider_lock = threading.Lock()
         self._wake_event = threading.Event()
         self._stop_event = threading.Event()
@@ -212,9 +211,6 @@ class ArtCoordinator:
     def stop(self):
         self._stop_event.set()
         self._wake_event.set()
-        with self._inflight_lock:
-            for ev in self._inflight.values():
-                ev.set()
 
     def join(self, timeout=5):
         if self._worker_thread is not None and self._worker_thread.is_alive():
@@ -225,7 +221,7 @@ class ArtCoordinator:
 
     def wake(self, market_id=''):
         if market_id:
-            with self._inflight_lock:
+            with self._wake_lock:
                 if market_id not in self._pending_mids:
                     self._pending_mids.append(market_id)
         self._wake_event.set()
@@ -269,129 +265,34 @@ class ArtCoordinator:
             pv.configure_runtime(lang=(user or {}).get('lang'))
             return pv
 
-    def _lookup_art(self, pv, market_id, asin, season=-2, content_type='', series_asin=''):
-        season_int = int(season)
-        extra = f' and season = {season_int}' if season_int > -2 else ''
-        series = content_type == 'season' and self._s.disptvshow
-        series_art = season_int > -1 and self._s.useshowfanart and self._s.tvdb_art != 0
-
-        item_art = None
-        show_art = None
-        with pv._dbLock:
-            row = pv._db.execute(
-                'SELECT info FROM art WHERE market_id = ? AND asin LIKE (?)' + extra,
-                (market_id, f'%{asin}%')
-            ).fetchone()
-            if row:
-                item_art = {k: v for k, v in json.loads(row[0]).items() if v != self._g.na and v is not None}
-            sa = series_asin or (item_art.get('seriesasin', '') if item_art else '')
-            if ((series_art and row) or (series and sa)) and sa:
-                srow = pv._db.execute(
-                    'SELECT info FROM art WHERE market_id = ? AND asin LIKE (?) AND season = -1',
-                    (market_id, f'%{sa}%')
-                ).fetchone()
-                if srow:
-                    show_art = {k: v for k, v in json.loads(srow[0]).items() if v != self._g.na and v is not None}
-        return item_art, show_art
-
-    def _pick_field_url(self, item_art, show_art, field, season=-2, content_type='', fallback=''):
-        item_art = item_art or {}
-        show_art = show_art or {}
-        season_int = int(season)
-        series = content_type == 'season' and self._s.disptvshow
-        series_art = season_int > -1 and self._s.useshowfanart and self._s.tvdb_art != 0
-
-        if field == 'fanart':
-            if series_art or series:
-                return show_art.get('fanart') or item_art.get('fanart') or fallback
-            return item_art.get('fanart') or fallback
-        if field in ('poster', 'thumb'):
-            if series:
-                return show_art.get('poster') or item_art.get('poster') or show_art.get('thumb') or item_art.get('thumb') or fallback
-            return item_art.get('poster') or item_art.get('thumb') or fallback
-        if field == 'banner':
-            if series:
-                return show_art.get('banner') or item_art.get('banner') or fallback
-            return item_art.get('banner') or fallback
-        return item_art.get(field) or fallback
-
-    @staticmethod
-    def _pop_missing_row(pv, market_id, asin):
-        with pv._dbLock:
-            row = pv._db.execute(
-                'SELECT asins, title, year, content, info FROM miss WHERE market_id = ? AND asins = ? LIMIT 1',
-                (market_id, asin)
-            ).fetchone()
-            if row:
-                with pv._db:
-                    pv._db.execute(
-                        'DELETE FROM miss WHERE market_id = ? AND asins = ?',
-                        (market_id, asin)
-                    )
-            return row
-
     def _claim_missing_batch(self, pv, market_id, limit=6):
+        query = (
+            'SELECT asins, title, year, content, info FROM miss WHERE market_id = ? '
+            "ORDER BY CASE WHEN content LIKE 'meta:%' THEN 1 ELSE 0 END LIMIT ?"
+            if self._s.preload_seasons
+            else "SELECT asins, title, year, content, info FROM miss WHERE market_id = ? AND content NOT LIKE 'meta:%' LIMIT ?"
+        )
         with pv._dbLock:
-            candidates = pv._db.execute(
-                'SELECT asins FROM miss WHERE market_id = ? LIMIT ?',
-                (market_id, limit * 4)
-            ).fetchall()
-        if not candidates:
-            return {}, []
-
-        claimed_events = {}
-        with self._inflight_lock:
-            for (asin,) in candidates:
-                key = (market_id, asin)
-                if key not in self._inflight:
-                    ev = threading.Event()
-                    self._inflight[key] = ev
-                    claimed_events[asin] = ev
-                    if len(claimed_events) >= limit:
-                        break
-        if not claimed_events:
-            return {}, []
-
-        claimed_asins = list(claimed_events.keys())
-        placeholders = ','.join('?' for _ in claimed_asins)
-        with pv._dbLock:
-            rows = pv._db.execute(
-                f'SELECT asins, title, year, content, info FROM miss WHERE market_id = ? AND asins IN ({placeholders})',
-                [market_id] + claimed_asins
-            ).fetchall()
+            rows = pv._db.execute(query, (market_id, limit)).fetchall()
             if rows:
+                placeholders = ','.join('?' for _ in rows)
                 with pv._db:
                     pv._db.execute(
                         f'DELETE FROM miss WHERE market_id = ? AND asins IN ({placeholders})',
                         [market_id] + [r[0] for r in rows]
                     )
+        return rows
 
-        found_asins = {r[0] for r in rows}
-        stale = [asin for asin in claimed_asins if asin not in found_asins]
-        if stale:
-            with self._inflight_lock:
-                for asin in stale:
-                    ev = claimed_events.pop(asin, None)
-                    if ev is not None:
-                        self._inflight.pop((market_id, asin), None)
-                        ev.set()
-        return claimed_events, rows
-
-    def _run_single_row(self, row, pv, market_id, claimed_events):
-        asin = row[0]
+    @staticmethod
+    def _run_single_row(row, pv):
         try:
-            pv.retrieveArtWork(*row)
+            return bool(pv.retrieveArtWork(*row))
         except Exception as exc:
             Log(f'retrieveArtWork worker error: {exc}', Log.WARNING)
-        finally:
-            with self._inflight_lock:
-                ev = claimed_events.pop(asin, None)
-                if ev is not None:
-                    self._inflight.pop((market_id, asin), None)
-                    ev.set()
+            return False
 
     def _drain_once(self):
-        with self._inflight_lock:
+        with self._wake_lock:
             mids = list(self._pending_mids)
             self._pending_mids.clear()
         if not mids:
@@ -400,7 +301,7 @@ class ArtCoordinator:
                 return False
             mids = [self._g.MarketID]
 
-        did_work = False
+        did_update = False
         for mid in mids:
             if self._should_stop():
                 break
@@ -408,29 +309,24 @@ class ArtCoordinator:
             if pv is None:
                 continue
             while not self._should_stop():
-                claimed_events, rows = self._claim_missing_batch(pv, mid, limit=6)
-                if not claimed_events and not rows:
+                rows = self._claim_missing_batch(pv, mid, limit=6)
+                if not rows:
                     break
-                did_work = True
-                try:
-                    if len(rows) == 1:
-                        self._run_single_row(rows[0], pv, mid, claimed_events)
-                    elif rows:
-                        with ThreadPoolExecutor(max_workers=min(3, len(rows))) as executor:
-                            futures = [executor.submit(self._run_single_row, row, pv, mid, claimed_events) for row in rows]
-                            for fut in as_completed(futures):
-                                if self._should_stop():
-                                    break
-                                try:
-                                    fut.result()
-                                except Exception as exc:
-                                    Log(f'retrieveArtWork worker error: {exc}', Log.WARNING)
-                finally:
-                    with self._inflight_lock:
-                        for asin, ev in list(claimed_events.items()):
-                            self._inflight.pop((mid, asin), None)
-                            ev.set()
-        return did_work
+                if len(rows) == 1:
+                    if self._run_single_row(rows[0], pv):
+                        did_update = True
+                else:
+                    with ThreadPoolExecutor(max_workers=min(3, len(rows))) as executor:
+                        futures = [executor.submit(self._run_single_row, row, pv) for row in rows]
+                        for fut in as_completed(futures):
+                            if self._should_stop():
+                                break
+                            try:
+                                if fut.result():
+                                    did_update = True
+                            except Exception as exc:
+                                Log(f'retrieveArtWork worker error: {exc}', Log.WARNING)
+        return did_update
 
     def _worker_loop(self):
         while not self._should_stop():
@@ -439,50 +335,10 @@ class ArtCoordinator:
             if self._should_stop():
                 break
             try:
-                self._drain_once()
+                if self._drain_once() and not self._should_stop():
+                    pv = self._ensure_provider()
+                    if pv is not None:
+                        pv._refresh_container()
             except Exception as exc:
                 Log(f'ArtCoordinator worker loop error: {exc}', Log.WARNING)
-
-    def resolve_field(self, market_id, asin, field, season=-2, content_type='', series_asin='', fallback=''):
-        if self._should_stop() or not market_id or not asin:
-            return fallback
-
-        pv = self._ensure_provider(market_id)
-        if pv is None:
-            return fallback
-
-        item_art, show_art = self._lookup_art(pv, market_id, asin, season, content_type, series_asin)
-        if item_art is not None:
-            return self._pick_field_url(item_art, show_art, field, season, content_type, fallback)
-
-        key = (market_id, asin)
-        is_owner = False
-        with self._inflight_lock:
-            event = self._inflight.get(key)
-            if event is None:
-                event = threading.Event()
-                self._inflight[key] = event
-                is_owner = True
-
-        if is_owner:
-            try:
-                item_art, show_art = self._lookup_art(pv, market_id, asin, season, content_type, series_asin)
-                if item_art is None:
-                    row = self._pop_missing_row(pv, market_id, asin)
-                    if row is not None:
-                        pv.retrieveArtWork(*row)
-            except Exception as exc:
-                Log(f'ArtCoordinator on-demand error for {asin}: {exc}', Log.WARNING)
-            finally:
-                with self._inflight_lock:
-                    self._inflight.pop(key, None)
-                    event.set()
-        else:
-            deadline = time.monotonic() + 20.0
-            while not self._should_stop() and time.monotonic() < deadline:
-                if event.wait(timeout=0.5):
-                    break
-
-        item_art, show_art = self._lookup_art(pv, market_id, asin, season, content_type, series_asin)
-        return self._pick_field_url(item_art, show_art, field, season, content_type, fallback)
 

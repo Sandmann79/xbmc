@@ -353,7 +353,9 @@ def MFACheck(br, email, soup):
                 if stat in ['TransactionCompleted', 'TransactionCompletionTimeout']:
                     parsed_url = urlparse(url)
                     query = parse_qs(parsed_url.query)
-                    br.open(query['openid.return_to'][0])
+                    ret_urls = query.get('openid.return_to')
+                    if ret_urls:
+                        br.open(ret_urls[0])
                     break
                 elif stat in ['TransactionExpired', 'TransactionResponded']:
                     form_id = 'resend-approval-form'
@@ -802,71 +804,82 @@ def LogIn(retToken=False):
                           'app_info': {'auto_pv': 0, 'auto_pv_with_smsretriever': 0, 'smartlock_supported': 0, 'permission_runtime_grant': 0}}
                 init_cookie = {'frc': frc, 'map-md': b64encode(json.dumps(map_md).encode()).decode(), 'sid': ''}
                 br.session.headers.update(_g.headers_android)
-                br.open('https://www.' + user['sidomain'])
-                WriteLog(_redact_sensitive(br.get_current_page(), email), 'login-bu')
-                if not _findElem(br, link=[{'class': 'nav-show-sign-in'}, {'data-nav-ref': 'nav_ya_signin'}], log='bu'):
-                    return False
-                up = urlparse(br.get_url())
-                query = {k: v[0] for k, v in parse_qs(up.query).items()}
-                up_rt = urlparse(query['openid.return_to'])
-                up_rt = up_rt._replace(netloc=up.netloc, path='/ap/maplanding', query='')
-                query['openid.assoc_handle'] = 'amzn_piv_android_v2_' + user['locale']
-                query['openid.return_to'] = up_rt.geturl()
-                query.update({
-                    'openid.oa2.response_type': 'code',
-                    'openid.oa2.code_challenge_method': 'S256',
-                    'openid.oa2.code_challenge': challenge.decode(),
-                    'pageId': 'amzn_dv_ios_blue',
-                    'openid.ns.oa2': 'http://www.amazon.com/ap/ext/oauth/2',
-                    'openid.oa2.client_id': f'device:{clientid}',
-                    'openid.ns.pape': 'http://specs.openid.net/extensions/pape/1.0',
-                    'openid.oa2.scope': 'device_auth_access',
-                    'openid.mode': 'checkid_setup',
-                    'openid.identity': 'http://specs.openid.net/auth/2.0/identifier_select',
-                    'openid.ns': 'http://specs.openid.net/auth/2.0',
-                    'accountStatusPolicy': 'P1',
-                    'openid.claimed_id': 'http://specs.openid.net/auth/2.0/identifier_select',
-                    'language': user['lang'],
-                    'disableLoginPrepopulate': 0,
-                    'openid.pape.max_auth_age': 0
+                br.session.headers.update({
+                    'upgrade-insecure-requests': '1',
+                    'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9',
+                    'x-requested-with': 'com.amazon.avod.thirdpartyclient',
+                    'sec-fetch-site': 'none',
+                    'sec-fetch-mode': 'navigate',
+                    'sec-fetch-user': '?1',
+                    'sec-fetch-dest': 'document',
+                    'accept-language': f"{user['lang'].replace('_', '-')},{user['lang'].split('_')[0]};q=0.9,en-US;q=0.8,en;q=0.7",
                 })
-                up = up._replace(query=urlencode(query))
-                br.session.headers.update(
-                    {'upgrade-insecure-requests': '1',
-                     'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9',
-                     'x-requested-with': 'com.amazon.avod.thirdpartyclient',
-                     'sec-fetch-site': 'none',
-                     'sec-fetch-mode': 'navigate',
-                     'sec-fetch-user': '?1',
-                     'sec-fetch-dest': 'document',
-                     'accept-language': f"{user['lang'].replace('_', '-')},{user['lang'].split('_')[0]};q=0.9,en-US;q=0.8,en;q=0.7",
-                     'host': up.netloc
-                     }
-                )
                 br.session.cookies.update(init_cookie)
-                br.open(up.geturl())
+                oauth_url = _build_oauth_url(user, clientid, challenge)
+                br.open(oauth_url)
+                WriteLog(_redact_sensitive(br.get_current_page(), email), 'login-bu')
 
             if not _findElem(br, form='signIn'):
                 return False
             form = br.get_current_form()
-            form.set_input({'email': email, 'password': password})
-            if 'true' == _s.rememberme:
-                try:
-                    form.set_checkbox({'rememberMe': True})
-                except:
-                    pass
-            br.submit_selected()
             response, soup = parseHTML(br)
-            WriteLog(_redact_sensitive(response, email), 'login')
-
-            while any(sp in response for sp in _g.mfa_keywords):
-                br = MFACheck(br, email, soup)
-                if br is None:
-                    return False
-                if not br.get_current_form() is None:
-                    br.submit_selected()
+            app_action_el = soup.find('input', attrs={'name': 'appAction'})
+            is_claim_collect = bool(
+                (app_action_el and app_action_el.get('value') == 'SIGNIN_CLAIM_COLLECT')
+                or soup.find('input', attrs={'name': 'subPageType', 'value': 'FullPageUnifiedClaimCollect'})
+                or not form.form.find('input', attrs={'name': 'password'})
+            )
+            submit_creds = True
+            if is_claim_collect:
+                Log('Login Claim Collect (two-step signIn)')
+                form.set_input({'email': email})
+                br.submit_selected()
                 response, soup = parseHTML(br)
-                WriteLog(_redact_sensitive(response, email), 'login-mfa')
+                WriteLog(_redact_sensitive(response, email), 'login-claim')
+
+                while any(sp in response for sp in _g.mfa_keywords):
+                    br = MFACheck(br, email, soup)
+                    if br is None:
+                        return False
+                    if not br.get_current_form() is None:
+                        br.submit_selected()
+                    response, soup = parseHTML(br)
+                    WriteLog(_redact_sensitive(response, email), 'login-mfa')
+
+                cur_url = br.get_url()
+                if cur_url.endswith('?ref_=av_auth_return_redir') or ('action=sign-out' in response) or ('openid.oa2.authorization_code' in cur_url):
+                    submit_creds = False
+                elif any(err in response for err in ('message_error', 'auth-error-message-box', 'error-slot')):
+                    submit_creds = False
+                else:
+                    if not _findElem(br, form='signIn'):
+                        return False
+                    form = br.get_current_form()
+                    creds = {'password': password}
+                    if form.form.find('input', attrs={'name': 'email'}):
+                        creds['email'] = email
+                    form.set_input(creds)
+            else:
+                form.set_input({'email': email, 'password': password})
+
+            if submit_creds:
+                if 'true' == _s.rememberme:
+                    try:
+                        form.set_checkbox({'rememberMe': True})
+                    except:
+                        pass
+                br.submit_selected()
+                response, soup = parseHTML(br)
+                WriteLog(_redact_sensitive(response, email), 'login')
+
+                while any(sp in response for sp in _g.mfa_keywords):
+                    br = MFACheck(br, email, soup)
+                    if br is None:
+                        return False
+                    if not br.get_current_form() is None:
+                        br.submit_selected()
+                    response, soup = parseHTML(br)
+                    WriteLog(_redact_sensitive(response, email), 'login-mfa')
 
             if 'accountFixup' in response:
                 Log('Login AccountFixup')

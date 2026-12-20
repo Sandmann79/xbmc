@@ -950,7 +950,8 @@ def buildWidevineLicenseUrl(title_id, drm_path, devicetypeid=None):
     return f'{_g.ATVUrl}{drm_path}?{qs}'
 
 
-def buildPlaybackResourcesRequest(title_id, streamtype, playback_envelope, resource_type=None, request_hd=None):
+def buildPlaybackResourcesRequest(title_id, streamtype, playback_envelope, resource_type=None, request_hd=None,
+                                  capability_family='WebPlayer'):
     """Build (prs_path, drm_path, payload_dict) for GetVod/GetLive/GetLiveLinearPlaybackResources."""
     kind = _resolve_prs_kind(streamtype, resource_type)
     prs_path, drm_path = _PRS_ENDPOINTS[kind]
@@ -979,16 +980,25 @@ def buildPlaybackResourcesRequest(title_id, streamtype, playback_envelope, resou
         disp_w, disp_h = (1920, 1080)
         pb_customizations = {'capVideoDefinition': 'SD'}
 
-    global_params = {
-        'deviceCapabilityFamily': 'WebPlayer',
-        'playbackEnvelope': playback_envelope,
-        'capabilityDiscriminators': {
-            'operatingSystem': {'name': 'Windows', 'version': '10.0'},
-            'middleware': {'name': 'Chrome', 'version': '138.0.0.0'},
-            'nativeApplication': {'name': 'Chrome', 'version': '138.0.0.0'},
+    if capability_family == 'LivingRoomPlayer':
+        discriminators = {
+            'operatingSystem': {'name': 'Android', 'version': '11.0'},
             'hfrControlMode': 'Legacy',
             'displayResolution': {'height': disp_h, 'width': disp_w},
-        },
+        }
+    else:
+        discriminators = {
+            'operatingSystem': {'name': 'Windows', 'version': '10.0'},
+            'hfrControlMode': 'Legacy',
+            'displayResolution': {'height': disp_h, 'width': disp_w},
+            'middleware': {'name': 'Chrome', 'version': '138.0.0.0'},
+            'nativeApplication': {'name': 'Chrome', 'version': '138.0.0.0'},
+        }
+
+    global_params = {
+        'deviceCapabilityFamily': capability_family,
+        'playbackEnvelope': playback_envelope,
+        'capabilityDiscriminators': discriminators,
     }
 
     dash_common = {
@@ -1096,11 +1106,13 @@ def buildPlaybackResourcesRequest(title_id, streamtype, playback_envelope, resou
 
 
 def getPlaybackResources(title_id, streamtype, playback_envelope, useCookie=None, devicetypeid=None,
-                         proxyEndpoint=None, resource_type=None, request_hd=None, silent=False):
+                         proxyEndpoint=None, resource_type=None, request_hd=None, silent=False,
+                         capability_family='WebPlayer'):
     """Call Amazon's new PRS endpoints (GetVod/GetLive/GetLiveLinearPlaybackResources)."""
     dtid = devicetypeid or _g.dtid_web
     prs_path, drm_path, payload = buildPlaybackResourcesRequest(
-        title_id, streamtype, playback_envelope, resource_type=resource_type, request_hd=request_hd
+        title_id, streamtype, playback_envelope, resource_type=resource_type, request_hd=request_hd,
+        capability_family=capability_family
     )
     ux_locale = _get_ux_locale()
     qs = urlencode({
@@ -1112,15 +1124,15 @@ def getPlaybackResources(title_id, streamtype, playback_envelope, useCookie=None
         'firmware': '1',
         'titleId': title_id,
     })
-    prs_url = f'{_g.ATVUrl}{prs_path}?{qs}'
-    drm_url = f'{_g.ATVUrl}{drm_path}?{qs}'
-
     req_headers = {
         'Content-Type': 'text/plain',
         'Accept': '*/*',
-        'Origin': _g.BaseUrl,
-        'Referer': f'{_g.BaseUrl}/',
     }
+    if capability_family == 'WebPlayer':
+        req_headers['Origin'] = _g.BaseUrl
+        req_headers['Referer'] = f'{_g.BaseUrl}/'
+    prs_url = f'{_g.ATVUrl}{prs_path}?{qs}'
+    drm_url = f'{_g.ATVUrl}{drm_path}?{qs}'
     target_url = prs_url
     cookie_arg = useCookie
     if proxyEndpoint:

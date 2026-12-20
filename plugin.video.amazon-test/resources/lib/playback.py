@@ -466,18 +466,34 @@ def PlayVideo(name, asin, adultstr, streamtype, forcefb=0):
 
         if playback_envelope:
             use_new_prs = True
-            success, data, drm_url = getPlaybackResources(
-                resolved_tid, streamtype, playback_envelope,
-                useCookie=cookie, devicetypeid=dtid,
-                proxyEndpoint=(None if bypassproxy else 'gpr'),
-                resource_type=resource_type
-            )
-            if success and isinstance(data, dict):
-                session_handoff_token = get_key('', data, 'sessionization', 'sessionHandoffToken')
+            prs_proxy = None if bypassproxy else 'gpr'
+            prs_attempts = []
+            # On Widevine L1 VOD/Trailer, LivingRoomPlayer + Android token unlocks 4K UHD/HDR on GetVodPlaybackResources
+            if _s.wvl1_device and streamtype < 2:
+                android_vars = _getPlaybackVars(preferToken=True)
+                if android_vars and isinstance(android_vars[0], dict):
+                    prs_attempts.append((android_vars, 'LivingRoomPlayer'))
+            prs_attempts.append((playback_vars, 'WebPlayer'))
+
+            for pvars, cap_fam in prs_attempts:
+                p_cookie, p_req_param, p_headers, p_dtid, p_req_headers = pvars
+                success, data, drm_url = getPlaybackResources(
+                    resolved_tid, streamtype, playback_envelope,
+                    useCookie=p_cookie, devicetypeid=p_dtid,
+                    proxyEndpoint=prs_proxy, resource_type=resource_type,
+                    capability_family=cap_fam,
+                )
+                if success:
+                    cookie, req_param, headers, dtid, req_headers = pvars
+                    session_handoff_token = get_key('', data, 'sessionization', 'sessionHandoffToken')
+                    Log(f'PRS playback succeeded using {cap_fam} (dtid={p_dtid})', Log.DEBUG)
+                    break
+                Log(f'PRS playback attempt failed using {cap_fam} (dtid={p_dtid})', Log.WARNING)
         else:
             Log(f'playbackEnvelope unavailable for {asin} (streamtype={streamtype}), falling back to legacy GetPlaybackResources', Log.WARNING)
             # Legacy fallback: try Android token auth first on L1 devices, then cookie auth (e.g. Freevee)
-            for preferTokenToCookie in ([True, False] if _s.wvl1_device and streamtype < 2 else [False]):
+            fallback_modes = [True, False] if _s.wvl1_device and streamtype < 2 else [False]
+            for preferTokenToCookie in fallback_modes:
                 playback_vars = _getPlaybackVars(preferTokenToCookie)
                 if not playback_vars:
                     _g.dialog.notification(getString(30203), getString(30200), xbmcgui.NOTIFICATION_ERROR)
@@ -550,9 +566,10 @@ def PlayVideo(name, asin, adultstr, streamtype, forcefb=0):
             prs_lic_headers.update({
                 'Content-Type': 'text/plain',
                 'Accept': '*/*',
-                'Origin': _g.BaseUrl,
-                'Referer': f'{_g.BaseUrl}/',
             })
+            if dtid == _g.dtid_web:
+                prs_lic_headers['Origin'] = _g.BaseUrl
+                prs_lic_headers['Referer'] = f'{_g.BaseUrl}/'
             if list(map(int, is_version.split('.'))) < [22, 1, 5]:
                 lic_body_legacy = json.dumps({
                     'includeHdcpTestKey': True,

@@ -620,7 +620,7 @@ class PrimeVideo(Singleton):
                     except:
                         folderType = 2  # Default to category
                     if folderType in [5, 3, 2, 0]:
-                        if 'children' in entry:
+                        if 'children' in entry and folderType == 2:
                             gtis = ','.join(entry['children'])
                         else:
                             gt = entry['metadata']['compactGTI']

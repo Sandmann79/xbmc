@@ -10,10 +10,17 @@ def getConfig(cfile, defvalue=''):
     cfgfile = OSPJoin(getConfig.configPath, cfile)
 
     value = ''
-    if xbmcvfs.exists(cfgfile):
+    # writeConfig deletes the file for an empty value, so an existing empty file is normally a write in progress
+    # (another thread, the service or another invocation): give it up to 0.2 s before returning defvalue
+    for _ in range(20):
+        if not xbmcvfs.exists(cfgfile):
+            break
         f = xbmcvfs.File(cfgfile, 'r')
         value = f.read()
         f.close()
+        if value:
+            break
+        time.sleep(0.01)
 
     return value if value else defvalue
 

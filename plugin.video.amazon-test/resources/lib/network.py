@@ -916,6 +916,40 @@ def getPlaybackOptions(asin, streamtype=0, useCookie=None, detail_data=None, res
     return [], '', None
 
 
+def getProgress(asins, useCookie=True):
+    """Fetch the progress Amazon keeps for the active profile, made on any device (app, web, Kodi).
+
+    enrichItemMetadata takes many titles at once, so a whole list costs one short request.
+    Returns {asin: (position, runtime, watched)}, times in seconds, only for titles that have been started.
+    """
+    asins = list(dict.fromkeys(a for a in asins if a))
+    u_path = '' if _g.UsePrimeVideo else '/gp/video'
+    urls = []
+    for i in range(0, len(asins), 50):
+        enr_params = urlencode({
+            'metadataToEnrich': json.dumps({'playback': True}, separators=(',', ':')),
+            'titleIDsToEnrich': json.dumps(asins[i:i + 50], separators=(',', ':')),
+        })
+        urls.append(f'{_g.BaseUrl}{u_path}/api/enrichItemMetadata?{enr_params}')
+
+    progress = {}
+    xhr_headers = {'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'}
+    try:
+        for data in getURLParallel(urls, useCookie=useCookie, headers=xhr_headers).values():
+            for asin, item in (data.get('enrichments') or {}).items():
+                percentage = get_key(0, item or {}, 'progress', 'percentage')
+                if not percentage or get_key(False, item, 'progress', 'isLive'):
+                    continue
+                position = next((act['resumeTime'] for act in (item.get('playbackActions') or [])
+                                 if not act.get('isTrailer') and act.get('resumeTime')), 0)
+                watched = percentage >= 90  # same limit as for the local resume points (and Kodi's default)
+                if position or watched:
+                    progress[asin] = (position, position * 100 / percentage, watched)
+    except Exception as exc:  # nice to have, must never keep a list or a video from opening
+        Log(f'Progress not available: {exc}', Log.ERROR)
+    return progress
+
+
 def getPlaybackEnvelope(asin, streamtype=0, useCookie=None, detail_data=None):
     """Fetch a signed playbackEnvelope and resolved titleId (GTI) for VOD, Trailer, LiveLinear, or LiveEvent."""
     options, _, _ = getPlaybackOptions(asin, streamtype=streamtype, useCookie=useCookie, detail_data=detail_data, resolve_only=True)

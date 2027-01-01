@@ -68,7 +68,8 @@ def EntryPoint(argv):
         _g.pv.BrowseRoot()
     elif mode == 'PlayVideo':
         from .playback import PlayVideo
-        PlayVideo(args.get('name', ''), args.get('asin'), args.get('adult', '0'), int(args.get('trailer', '0')), int(args.get('selbitrate', '0')))
+        PlayVideo(args.get('name', ''), args.get('asin'), args.get('adult', '0'), int(args.get('trailer', '0')), int(args.get('selbitrate', '0')),
+                  kodi_resume='resume:true' in argv[3:])
     elif mode == 'openSettings':
         aid = args.get('url')
         aid = _g.is_addon if aid == 'is' else aid

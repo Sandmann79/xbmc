@@ -13,7 +13,7 @@ import xbmc, xbmcplugin, xbmcgui
 
 from .singleton import Singleton
 from .common import key_exists, return_item, return_value, sleep, findKey, MechanizeLogin, decode_token, get_key
-from .network import getURL, getURLData, FQify, GrabJSON, GrabJSONParallel, LocaleSelector
+from .network import getURL, getURLData, FQify, GrabJSON, GrabJSONParallel, LocaleSelector, getProgress
 from .db import init_dbs, SQLiteVideoData
 from .logging import Log
 from .itemlisting import setContentAndView, addVideo, addDir
@@ -525,6 +525,13 @@ class PrimeVideo(Singleton):
             if extra_keys:
                 self._videodata.preload(extra_keys)
 
+        # Progress made on any device, if this one reports its own to Amazon as well.
+        # Not part of the cached video data: it changes outside of Kodi
+        progress = {}
+        if not export and self._s.send_vp:
+            progress = getProgress([k for k in nodeKeys if get_key('', self._videodata[k] if k in self._videodata else node[k],
+                                                                   'metadata', 'videometa', 'mediatype') in ('episode', 'movie')])
+
         ft_exp = (2, 0, 1, 3, 0, 2)
         folderType = 0 if 'root' == path else 1
         folderTypeList = []
@@ -615,6 +622,8 @@ class PrimeVideo(Singleton):
                         folder = False
                         if 'runtime' in m:
                             infoLabel['duration'] = m['runtime']
+                        if key in progress:
+                            infoLabel['progress'] = progress[key]
                     try:
                         folderType = {'video': 0, 'movie': 5, 'episode': 4, 'tvshow': 2, 'season': 3, 'live': 0, 'event': 0}[m['videometa']['mediatype']]
                     except:

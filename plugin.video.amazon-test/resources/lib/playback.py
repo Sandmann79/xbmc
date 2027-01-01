@@ -20,7 +20,7 @@ from .common import Globals, Settings, jsonRPC, sleep, MechanizeLogin, get_key
 from .db import get_resume_point, save_resume_point
 from .logging import Log
 from .configs import getConfig
-from .network import getURL, getURLData, getATVData, getPlaybackEnvelope, getPlaybackOptions, getPlaybackResources
+from .network import getURL, getURLData, getATVData, getPlaybackEnvelope, getPlaybackOptions, getPlaybackResources, getProgress
 from .l10n import getString
 
 
@@ -66,7 +66,7 @@ def _Input(mousex=0, mousey=0, click=0, keys=None, delay='0.2'):
     Log(f'Input command: Mouse(x={mousex}, y={mousey}, click={click}), Keyboard({keys})')
 
 
-def PlayVideo(name, asin, adultstr, streamtype, forcefb=0):
+def PlayVideo(name, asin, adultstr, streamtype, forcefb=0, kodi_resume=False):
     def _check_output(*popenargs, **kwargs):
         p = subprocess.Popen(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, *popenargs, **kwargs)
         out, err = p.communicate()
@@ -630,6 +630,8 @@ def PlayVideo(name, asin, adultstr, streamtype, forcefb=0):
         player.cookie = cookie
         player.content = streamtype
         player.extern = extern
+        player.resume_asked = resume_asked
+        player.kodi_resume = kodi_resume
         player.path = mpd
         player.resolve(listitem)
 
@@ -685,6 +687,8 @@ def PlayVideo(name, asin, adultstr, streamtype, forcefb=0):
     amazonUrl = _g.BaseUrl + "/dp/" + (name if _g.UsePrimeVideo else asin)
     videoUrl = f"{amazonUrl}/?autoplay={'trailer' if streamtype == 1 else '1'}"
     extern = not xbmc.getInfoLabel('Container.PluginName').startswith('plugin.video.amazon')
+    # Kodi asks "Resume from ..." itself if the selected list item has a position: "resume:true" or the user chose the beginning
+    resume_asked = kodi_resume or (xbmc.getCondVisibility('ListItem.IsResumable') and asin in _getListItem('FileNameAndPath'))
     suc = False
 
     if extern:
@@ -820,6 +824,8 @@ class _AmazonPlayer(xbmc.Player):
         self.interval = 60
         self.running = False
         self.extern = False
+        self.resume_asked = False
+        self.kodi_resume = False
         self.resume = 0
         self.watched = 0
         self.content = 0
@@ -846,7 +852,12 @@ class _AmazonPlayer(xbmc.Player):
             Log('Ignoring start of another file', Log.DEBUG)
 
     def resolve(self, li):
-        if self.extern and not self.checkResume():
+        self.dbid = int('0' + _getListItem('DBID'))
+        Log(f'DBID: {self.dbid}')
+        if self.kodi_resume:
+            # The list can be older than the last viewing on another device. Without an answer Kodi uses the position of the list
+            self.resume = self.getAmazonProgress()[0]
+        elif not self.resume_asked and not self.checkResume():
             xbmcplugin.setResolvedUrl(_g.pluginhandle, True, xbmcgui.ListItem())
             xbmc.executebuiltin('Container.Refresh')
             return
@@ -859,9 +870,15 @@ class _AmazonPlayer(xbmc.Player):
         self.running = True
         self.getTimes('Starting Playback')
 
+    def getAmazonProgress(self):
+        # Amazon knows the progress of all devices, the local resume point only that of this one.
+        # Not for library items, there Kodi drops a position it does not know itself
+        if self.sendvp and self.content == 0 and not self.dbid:
+            for position, _, watched in getProgress([self.asin]).values():
+                return 0 if watched else position, watched
+        return 0, False
+
     def checkResume(self):
-        self.dbid = int('0' + _getListItem('DBID'))
-        Log(f'DBID: {self.dbid}')
         if self.dbid:
             dbtype = _getListItem('DBTYPE')
             result = jsonRPC(f'VideoLibrary.Get{dbtype}Details', 'resume,playcount', {f'{dbtype}id': self.dbid})
@@ -870,9 +887,16 @@ class _AmazonPlayer(xbmc.Player):
         if self.watched:
             self.resume = 0
             return True
-        if not self.resume:
+        # The next items of a playlist start unattended, no question there
+        if xbmc.PlayList(xbmc.PLAYLIST_VIDEO).getposition() < 1:
+            position, watched = self.getAmazonProgress()
+            if watched:
+                return True
+            if position > 180:
+                self.resume = position
+        if not self.resume and self.extern:
             self.getResumePoint()
-        if self.resume > 180 and self.extern:
+        if self.resume > 180:
             Log('Displaying Resumedialog')
             sel = _g.dialog.contextmenu([getString(12022).format(time.strftime("%H:%M:%S", time.gmtime(self.resume))), getString(12021)])
             if sel > -1:

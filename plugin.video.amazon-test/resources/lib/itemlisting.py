@@ -118,6 +118,13 @@ def addVideo(name, asin, infoLabels, cm=None, export=False):
     else:
         cm = cm if cm else []
         cm.insert(0, (getString(30101), 'Action(ToggleWatched)'))
+        if 'progress' in infoLabels:
+            # Kodi shows these and offers "Resume from ..." itself. For items without them it uses its own database
+            position, runtime, watched = infoLabels['progress']
+            if watched:
+                position = 0
+                infoLabels['playcount'] = 1
+            item.set_ResumePoint(position, runtime or infoLabels.get('duration') or 0)
         item.set_Info('Video', infoLabels)
         item.addContextMenuItems(cm)
         url += '&selbitrate=' + bitrate
@@ -190,6 +197,15 @@ class ListItem_InfoTag(xbmcgui.ListItem):
                     f(self.map[k]['convert'](v))
         else:
             self.setInfo(ctype, self._cleanInfos(infos))
+
+    def set_ResumePoint(self, position, runtime):
+        if _g.KodiVersion > 19:
+            if self.InfoTag is None:
+                self.InfoTag = self.getVideoInfoTag()
+            self.InfoTag.setResumePoint(float(position), float(runtime))
+        else:
+            self.setProperty('ResumeTime', str(position))
+            self.setProperty('TotalTime', str(runtime))
 
     def add_StreamInfo(self, ctype, infos):
         ct = ctype.capitalize()

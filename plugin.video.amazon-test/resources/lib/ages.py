@@ -31,7 +31,8 @@ class AgeRestrictions:
         AgePin = getConfig('age_pin')
         if AgePin:
             pin = self._g.dialog.input('PIN', type=xbmcgui.INPUT_ALPHANUM, option=xbmcgui.ALPHANUM_HIDE_INPUT)
-            return secrets.compare_digest(pin or '', AgePin)
+            # compare bytes: compare_digest raises TypeError for str with non-ASCII characters (e.g. an umlaut)
+            return secrets.compare_digest((pin or '').encode('utf-8'), AgePin.encode('utf-8'))
         return True
 
     def GetRestrictedAges(self):

@@ -219,7 +219,7 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
         data = {k: v for k, v in parse_qsl(self.raw_data)} if self.raw_data else None
         return path, headers, data
 
-    def _ForwardRequest(self, method, endpoint, headers, data, stream=False, use_auth=True):
+    def _ForwardRequest(self, method, endpoint, headers, data, stream=False, use_auth=True, retry=True):
         """Forwards the request to the proper target"""
         import requests
 
@@ -261,6 +261,11 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
                         old_sess.close()
                     except Exception:
                         pass
+            # The CDN resets idle keep-alive connections, a request that hits one fails at once. A GET is safe to repeat:
+            # try once more on a new connection. Not if connecting or waiting for the answer timed out, that would double the wait
+            if retry and method == 'get' and isinstance(exc, requests.exceptions.ConnectionError) and not isinstance(exc, requests.exceptions.Timeout):
+                Log('[PS] Retrying the GET once on a new connection')
+                return self._ForwardRequest(method, endpoint, headers, data, stream, use_auth, retry=False)
             self.send_error(502, 'Upstream request failed')
             return (None, None, None)
         if not stream and len(r.content) > MAX_CONTENT_LENGTH:

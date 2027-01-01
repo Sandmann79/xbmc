@@ -177,18 +177,20 @@ class ProxyHTTPD(BaseHTTPRequestHandler):
         path = [p for p in parsed_url.path.lstrip('/').split('/') if p]
         expected_token = getattr(self.server, 'token', None) or getConfig('proxytoken')
         if expected_token:
+            # compare bytes: compare_digest raises TypeError for str with non-ASCII characters
+            expected_token = expected_token.encode('utf-8')
             token_valid = False
-            if path and secrets.compare_digest(path[0], expected_token):
+            if path and secrets.compare_digest(path[0].encode('utf-8'), expected_token):
                 token_valid = True
                 path = path[1:]
             else:
                 hdr_token = self.headers.get('X-Proxy-Token', '')
-                if hdr_token and secrets.compare_digest(hdr_token, expected_token):
+                if hdr_token and secrets.compare_digest(hdr_token.encode('utf-8'), expected_token):
                     token_valid = True
                 else:
                     query_params = dict(parse_qsl(parsed_url.query))
                     q_token = query_params.get('token', '')
-                    if q_token and secrets.compare_digest(q_token, expected_token):
+                    if q_token and secrets.compare_digest(q_token.encode('utf-8'), expected_token):
                         token_valid = True
             if not token_valid:
                 Log(f'[PS] Blocked unauthorized {method} request (invalid runtime token)', Log.ERROR)

@@ -157,6 +157,7 @@ class PrimeVideo(Singleton):
 
     def _UpdateProfiles(self, data=None):
         data = GrabJSON(self._g.BaseUrl + '/gp/video/profiles') if data is None else data
+        data = data or {}  # GrabJSON returns None when the request fails
         data = data.get('lists', data)
         pr = data.get('cerberus', data.get('profiles'))
         perm = get_key({}, data, 'permissions', 'editAndEnterPermissions')
@@ -272,7 +273,7 @@ class PrimeVideo(Singleton):
                 query = challenge['endpoint']['query']
                 query['pin'] = pin
                 proof = GrabJSON(self._g.BaseUrl + challenge['endpoint']['partialURL'], query)
-                if 'pinProof' in proof:
+                if proof and 'pinProof' in proof:
                     return {'pinProof': proof['pinProof']}
             return {}
 
